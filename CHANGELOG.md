@@ -8,6 +8,17 @@ All notable changes to Thrum are documented here. The format follows
 
 ### Added
 
+- A device that refuses a commit or welcome it processed late asks to be
+  welcomed again (#45, decision 0020). `POST /v1/conversations/{id}/rejoin`
+  records the request. The conversation list shows open requests as
+  `rejoin`, and the export lists the caller's own. The next member to run
+  `sync` replaces the device's leaf with a fresh one in a single commit,
+  sent with `?rejoined=`, which clears the request.
+  `DeviceCrypto::stage_replace_members`, `forget_group`,
+  `roster::plan_rejoins` and `MlsError::Refused` support it. `check_commit`
+  accepts the removal of a listed device when the same commit adds it
+  again.
+
 - `POST /v1/conversations/{id}/messages?commit_epoch=N` marks the payload
   as a commit for epoch N (decision 0018). The server delivers a commit to
   the sending device too. `DeviceCrypto::stage_add_members`,

@@ -129,6 +129,14 @@ pub async fn remove_member(
     if removed == 0 {
         return Err(ApiError::not_found());
     }
+    sqlx::query(
+        "DELETE FROM rejoin_requests WHERE conversation_id = $1
+         AND device_id IN (SELECT id FROM devices WHERE user_id = $2)",
+    )
+    .bind(&conversation_id)
+    .bind(user_id)
+    .execute(&state.db)
+    .await?;
     // Remember the removal, so an invite cannot undo it; only the admin
     // adding them again does.
     sqlx::query(

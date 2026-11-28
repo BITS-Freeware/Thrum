@@ -70,6 +70,10 @@ pub async fn create_conversation(
 /// last commit taken, byte for byte, gets that commit's id again and is not
 /// queued twice, so a sender whose reply was lost can learn it went through.
 ///
+/// `rejoined` lists devices a commit welcomes back after they asked to
+/// rejoin (decision 0020); taking the commit clears their requests, so the
+/// next member to sync does not replace them again.
+///
 /// Returns the message id and the device ids the message was queued for;
 /// no devices for a repeated commit.
 pub async fn store_message(
@@ -79,6 +83,7 @@ pub async fn store_message(
     payload: &[u8],
     queue_cap: u64,
     commit_epoch: Option<u64>,
+    rejoined: &[String],
 ) -> Result<(String, Vec<String>), ApiError> {
     let (sender_user, sender_device) = sender;
     let message_id = Uuid::new_v4().to_string();
@@ -150,6 +155,16 @@ pub async fn store_message(
         .execute(&mut *tx)
         .await
         .map_err(|_| internal())?;
+        for device_id in rejoined {
+            sqlx::query(
+                "DELETE FROM rejoin_requests WHERE conversation_id = $1 AND device_id = $2",
+            )
+            .bind(conversation_id)
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| internal())?;
+        }
     }
     sqlx::query("INSERT INTO messages (id, conversation_id, sender_device, payload, created_at) VALUES ($1, $2, $3, $4, $5)")
         .bind(&message_id)

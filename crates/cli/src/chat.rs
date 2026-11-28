@@ -13,7 +13,7 @@ use thrum_core::attachment::{FileKey, KEY_LEN, NONCE_LEN};
 use thrum_core::envelope::{AppMessage, Envelope, decode_envelope, encode_envelope};
 use thrum_core::membership::ServerRoster;
 use thrum_core::mls::{DeviceCrypto, Incoming, split_identity};
-use thrum_core::roster::{RosterAction, departed_members, plan_roster};
+use thrum_core::roster::{RosterAction, departed_members, plan_rejoins, plan_roster};
 
 use crate::api::Client;
 use crate::lock::DeviceLock;
@@ -37,7 +37,7 @@ impl SyncReport {
     fn push(&mut self, conversation_id: &str, kind: &str, identity: &str) {
         let line = format!("{kind} {identity} in {conversation_id}");
         match kind {
-            "added" => self.added.push(line),
+            "added" | "rejoined" => self.added.push(line),
             "removed" => self.removed.push(line),
             _ => self.pending.push(line),
         }
@@ -438,6 +438,11 @@ impl Chat {
         let mut pending = Vec::new();
         let mut newly_trusted = Vec::new();
         let mut newly_known = Vec::new();
+        let mut to_replace: Vec<(String, String)> = Vec::new();
+        let rejoins = self
+            .client
+            .conversation_rejoins(&self.session.token, conversation_id)
+            .await?;
         let mut server = ServerRoster::new();
         for member in members {
             let devices = self
@@ -474,6 +479,13 @@ impl Chat {
                     }
                 }
             }
+            for identity in plan_rejoins(self.identity(), &roster, member, &active, &rejoins) {
+                let device_id = identity
+                    .split_once('#')
+                    .map(|(_, device_id)| device_id.to_string())
+                    .unwrap_or_default();
+                to_replace.push((identity, device_id));
+            }
             let in_group = roster.iter().any(|identity| {
                 thrum_core::mls::split_identity(identity)
                     .is_some_and(|(account, _)| account.eq_ignore_ascii_case(member))
@@ -508,6 +520,14 @@ impl Chat {
                 }
             }
         }
+        self.replace_rejoining(
+            conversation_id,
+            to_replace,
+            &changed_keys,
+            &server,
+            &mut report,
+        )
+        .await?;
         let mut packages = Vec::new();
         let mut added = Vec::new();
         for (identity, device_id) in to_add {
@@ -601,6 +621,83 @@ impl Chat {
         ))
     }
 
+    /// Replace the leaves of devices that asked to be welcomed again with
+    /// fresh ones, in one commit (decision 0020). A device whose key
+    /// changed since it was pinned, or whose package does not check out,
+    /// is left for the next sync. When another commit takes the epoch
+    /// first, the request is still open and the next sync tries again.
+    async fn replace_rejoining(
+        &self,
+        conversation_id: &str,
+        to_replace: Vec<(String, String)>,
+        changed_keys: &[String],
+        server: &ServerRoster,
+        report: &mut SyncReport,
+    ) -> Result<(), String> {
+        let mut identities = Vec::new();
+        let mut packages = Vec::new();
+        for (identity, device_id) in to_replace {
+            if changed_keys.contains(&identity) {
+                continue;
+            }
+            let Some(package) = self
+                .client
+                .fetch_key_package(&self.session.token, &device_id)
+                .await?
+            else {
+                continue;
+            };
+            match self.crypto.check_key_package(&package, &identity, server) {
+                Ok(()) => {
+                    identities.push(identity);
+                    packages.push(package);
+                }
+                Err(error) => crate::errln!("warning: not welcoming {identity} again: {error}"),
+            }
+        }
+        if identities.is_empty() {
+            return Ok(());
+        }
+        let pending = self
+            .crypto
+            .stage_replace_members(conversation_id, &identities, &packages)
+            .map_err(|error| error.to_string())?;
+        if self.send_staged(conversation_id, &pending).await? {
+            for identity in &identities {
+                report.push(conversation_id, "rejoined", identity);
+            }
+        }
+        Ok(())
+    }
+
+    /// The line shown when this device asked to be welcomed again.
+    fn rejoin_note(conversation_id: &str) -> String {
+        format!("left {conversation_id} after refusing a change; asked to be welcomed again")
+    }
+
+    /// Ask to be welcomed into a conversation again after refusing a change
+    /// to it, and drop this device's copy of the group, which can no longer
+    /// follow the others (decision 0020). An `Err` leaves the refused
+    /// payload queued, so it is tried, and the request made, again.
+    async fn ask_to_rejoin(&self, conversation_id: &str) -> Result<(), String> {
+        match self
+            .client
+            .request_rejoin(&self.session.token, conversation_id)
+            .await
+        {
+            Ok(()) => {}
+            // No longer a member: nobody will welcome it, and the group is
+            // of no use either.
+            Err(error) if error.contains("404") => {}
+            Err(error) => return Err(format!("message not applied yet: {error}")),
+        }
+        self.crypto
+            .forget_group(conversation_id)
+            .map_err(|error| error.to_string())?;
+        self.persist()
+            .map_err(|error| format!("could not save MLS state: {error}"))
+    }
+
     /// Send a staged commit and settle it: merged when the server takes it
     /// (or took it before, for a retry), dropped when another commit took
     /// its epoch first. True when taken. A request that keeps failing
@@ -622,6 +719,7 @@ impl Chat {
                     conversation_id,
                     &payload,
                     pending.epoch,
+                    &pending.rejoined,
                 )
                 .await
             {
@@ -1050,16 +1148,18 @@ impl Chat {
                 } else {
                     None
                 };
-                let mut outcome = Err(String::new());
+                let mut outcome = Err(thrum_core::mls::MlsError::NoGroup);
                 for refresh in [false, true] {
                     let roster = self
                         .server_roster(conversation_id, refresh)
                         .await
                         .map_err(|error| format!("welcome not applied yet: {error}"))?;
-                    outcome = self
-                        .crypto
-                        .process_welcome_at(conversation_id, &data, &roster, server_epoch)
-                        .map_err(|error| error.to_string());
+                    outcome = self.crypto.process_welcome_at(
+                        conversation_id,
+                        &data,
+                        &roster,
+                        server_epoch,
+                    );
                     if outcome.is_ok() {
                         break;
                     }
@@ -1073,6 +1173,13 @@ impl Chat {
                             .map_err(|error| format!("could not save MLS state: {error}"))?;
                         self.pin_group_keys(&group_conversation);
                         Ok(Some(format!("joined {group_conversation}")))
+                    }
+                    // The welcome brings a device the server no longer lists:
+                    // a later change overtook it. Ask to be welcomed again.
+                    Err(thrum_core::mls::MlsError::Refused(reason)) => {
+                        crate::errln!("welcome not applied: {reason}");
+                        self.ask_to_rejoin(conversation_id).await?;
+                        Ok(Some(Self::rejoin_note(conversation_id)))
                     }
                     Err(error) => {
                         crate::errln!("welcome not applied: {error}"); // stale, foreign or forged
@@ -1127,9 +1234,14 @@ impl Chat {
                         let note = roster_note(&before, &after);
                         Ok(if note.is_empty() { None } else { Some(note) })
                     }
+                    // Refused against the server's roster even when fresh: the
+                    // change was overtaken by a later one, or is not allowed.
+                    // This device cannot follow the group past it; it asks
+                    // to be welcomed again (decision 0020).
                     Ok(Incoming::Rejected(reason)) => {
                         crate::errln!("commit refused: {reason}");
-                        Ok(None)
+                        self.ask_to_rejoin(conversation_id).await?;
+                        Ok(Some(Self::rejoin_note(conversation_id)))
                     }
                     Ok(Incoming::Ignored) => Ok(None),
                     Ok(Incoming::Early) => {

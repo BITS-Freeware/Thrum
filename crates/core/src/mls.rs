@@ -34,6 +34,10 @@ pub enum MlsError {
     BadIdentity,
     /// The state directory could not be read or written.
     Io(std::io::Error),
+    /// A welcome brings a leaf the server's roster does not list now. The
+    /// change may simply have been overtaken by a later one; the device can
+    /// ask to be welcomed again (decision 0020).
+    Refused(String),
 }
 
 impl std::fmt::Display for MlsError {
@@ -44,6 +48,7 @@ impl std::fmt::Display for MlsError {
             MlsError::UnknownMember => write!(f, "member not found in the group"),
             MlsError::BadIdentity => write!(f, "identity is not username#device-id"),
             MlsError::Io(error) => write!(f, "MLS state I/O: {error}"),
+            MlsError::Refused(message) => write!(f, "MLS error: {message}"),
         }
     }
 }
@@ -176,6 +181,10 @@ pub struct PendingCommit {
     pub epoch: u64,
     pub commit: Vec<u8>,
     pub welcome: Option<Vec<u8>>,
+    /// Device ids this commit welcomes back after they asked to rejoin; the
+    /// server clears their requests when it takes the commit.
+    #[serde(default)]
+    pub rejoined: Vec<String>,
 }
 
 /// Where a conversation's pending commit bytes live in the key store, next
@@ -566,17 +575,7 @@ impl DeviceCrypto {
         conversation_id: &str,
         key_packages: &[Vec<u8>],
     ) -> Result<PendingCommit, MlsError> {
-        let packages: Vec<KeyPackage> = key_packages
-            .iter()
-            .map(|bytes| {
-                guard_panics(|| {
-                    KeyPackageIn::tls_deserialize_exact_bytes(bytes)
-                        .map_err(other)?
-                        .validate(self.provider.crypto(), ProtocolVersion::Mls10)
-                        .map_err(other)
-                })
-            })
-            .collect::<Result<_, _>>()?;
+        let packages = self.validated_packages(key_packages)?;
         let mut group = self.group_mut(conversation_id)?;
         group
             .clear_pending_commit(self.provider.storage())
@@ -597,6 +596,7 @@ impl DeviceCrypto {
             epoch,
             commit: commit.tls_serialize_detached().map_err(other)?,
             welcome,
+            rejoined: Vec::new(),
         };
         self.store_pending(conversation_id, Some(&pending))?;
         Ok(pending)
@@ -628,9 +628,97 @@ impl DeviceCrypto {
             epoch,
             commit: commit.tls_serialize_detached().map_err(other)?,
             welcome: None,
+            rejoined: Vec::new(),
         };
         self.store_pending(conversation_id, Some(&pending))?;
         Ok(pending)
+    }
+
+    /// Stage one commit that replaces each listed member's leaf with a
+    /// fresh one from its key package, for devices that asked to be
+    /// welcomed again (decision 0020). `identities` and `key_packages` pair
+    /// up in order; the caller checks each package belongs to its identity.
+    /// The commit waits, as [`DeviceCrypto::stage_add_members`] does, and
+    /// its welcome goes out once the server took it.
+    pub fn stage_replace_members(
+        &self,
+        conversation_id: &str,
+        identities: &[String],
+        key_packages: &[Vec<u8>],
+    ) -> Result<PendingCommit, MlsError> {
+        if identities.is_empty() || identities.len() != key_packages.len() {
+            return Err(MlsError::Other(
+                "a replacement needs one key package per member".into(),
+            ));
+        }
+        let packages = self.validated_packages(key_packages)?;
+        let mut group = self.group_mut(conversation_id)?;
+        group
+            .clear_pending_commit(self.provider.storage())
+            .map_err(other)?;
+        let indexes = identities
+            .iter()
+            .map(|identity| {
+                group
+                    .members()
+                    .find_map(|member| {
+                        let leaf = leaf_of(&member.credential, &member.signature_key);
+                        (&leaf.identity == identity).then_some(member.index)
+                    })
+                    .ok_or(MlsError::UnknownMember)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let epoch = group.epoch().as_u64();
+        let messages = group
+            .swap_members(&self.provider, &self.signer, &indexes, &packages)
+            .map_err(other)?;
+        let welcome = match messages.welcome.body() {
+            MlsMessageBodyOut::Welcome(w) => Some(w.tls_serialize_detached().map_err(other)?),
+            _ => {
+                return Err(MlsError::Other(
+                    "swap_members did not return a welcome".into(),
+                ));
+            }
+        };
+        let pending = PendingCommit {
+            epoch,
+            commit: messages.commit.tls_serialize_detached().map_err(other)?,
+            welcome,
+            rejoined: identities
+                .iter()
+                .filter_map(|identity| split_identity(identity))
+                .map(|(_, device_id)| device_id.to_string())
+                .collect(),
+        };
+        self.store_pending(conversation_id, Some(&pending))?;
+        Ok(pending)
+    }
+
+    /// Drop this device's copy of a conversation's group, with any commit
+    /// or welcome of its own still waiting. Used when the device refused a
+    /// change and asked to be welcomed again: its copy can no longer follow
+    /// the others, and a welcome brings it back.
+    pub fn forget_group(&self, conversation_id: &str) -> Result<(), MlsError> {
+        if let Some(mut group) = self.group(conversation_id)? {
+            group.delete(self.provider.storage()).map_err(other)?;
+        }
+        self.store_pending(conversation_id, None)?;
+        self.store_welcome(conversation_id, None);
+        Ok(())
+    }
+
+    fn validated_packages(&self, key_packages: &[Vec<u8>]) -> Result<Vec<KeyPackage>, MlsError> {
+        key_packages
+            .iter()
+            .map(|bytes| {
+                guard_panics(|| {
+                    KeyPackageIn::tls_deserialize_exact_bytes(bytes)
+                        .map_err(other)?
+                        .validate(self.provider.crypto(), ProtocolVersion::Mls10)
+                        .map_err(other)
+                })
+            })
+            .collect()
     }
 
     /// The commit this device staged for a conversation and has neither
@@ -922,8 +1010,15 @@ impl DeviceCrypto {
             .members()
             .map(|member| leaf_of(&member.credential, &member.signature_key))
             .collect();
-        check_welcome(roster, conversation_id, &group_id, &self.identity, &members)
-            .map_err(MlsError::Other)?;
+        check_welcome(roster, conversation_id, &group_id, &self.identity, &members).map_err(
+            |reason| {
+                if reason.starts_with("welcome refused:") {
+                    MlsError::Refused(reason)
+                } else {
+                    MlsError::Other(reason)
+                }
+            },
+        )?;
         staged.into_group(&self.provider).map_err(other)?;
         Ok(group_id)
     }
@@ -1301,6 +1396,58 @@ mod tests {
                 Ok(Incoming::Application { .. })
             ));
         }
+    }
+
+    #[test]
+    fn a_device_that_dropped_its_group_is_welcomed_back_with_a_fresh_leaf() {
+        let alice = device("alice", 1);
+        let bob = device("bob", 1);
+        let (_, conversation) = setup_two(&alice, &bob);
+        let conversation = String::from_utf8(conversation).unwrap();
+        let roster = roster_of(&[&alice, &bob]);
+
+        bob.forget_group(&conversation).expect("forget");
+        assert!(!bob.has_group(&conversation).unwrap());
+        let pending = alice
+            .stage_replace_members(
+                &conversation,
+                &[bob.identity().to_string()],
+                &[bob.new_key_package().unwrap()],
+            )
+            .expect("stage");
+        assert_eq!(pending.rejoined, vec!["device-1".to_string()]);
+        assert!(matches!(
+            alice.process_incoming(&conversation, &pending.commit, &roster),
+            Ok(Incoming::Commit)
+        ));
+        let welcome = alice.unsent_welcome(&conversation).expect("welcome waits");
+        bob.process_welcome(&conversation, &welcome, &roster)
+            .expect("bob joins again");
+        assert_eq!(alice.group_members(&conversation).unwrap().len(), 2);
+        let hello = alice.encrypt(&conversation, b"hello again").unwrap();
+        assert!(matches!(
+            bob.process_incoming(&conversation, &hello, &roster),
+            Ok(Incoming::Application { payload, .. }) if payload == b"hello again"
+        ));
+    }
+
+    #[test]
+    fn a_welcome_that_lists_an_unlisted_device_is_refused_as_overtaken() {
+        let alice = device("alice", 1);
+        let bob = device("bob", 1);
+        let carol = device("carol", 1);
+        let (_, conversation) = setup_two(&alice, &bob);
+        let conversation = String::from_utf8(conversation).unwrap();
+        let pending = alice
+            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()])
+            .expect("stage");
+        let welcome = pending.welcome.expect("welcome");
+        // bob left the server's roster before carol read her welcome.
+        let roster = roster_of(&[&alice, &carol]);
+        assert!(matches!(
+            carol.process_welcome(&conversation, &welcome, &roster),
+            Err(MlsError::Refused(_))
+        ));
     }
 
     #[test]

@@ -138,7 +138,10 @@ is withdrawn, the entry stays with the reason.
 - **Source**: decision 0006 choices 1-2.
 - **Checked by**: `thrum-core` `mls::tests::identity_split`,
   `roundtrip_between_two_members`; `thrum-cli` e2e
-  `a_second_device_joins_existing_conversations`.
+  `a_second_device_joins_existing_conversations`; `thrum-cli`
+  `rejoin::a_device_that_refuses_a_late_welcome_is_welcomed_again` and
+  `a_device_that_refuses_a_late_commit_is_welcomed_again` (a device that
+  refused a change it saw late is brought back, decision 0020).
 - **Could break under**: a username containing `#`; case differences
   between the username in the credential and the one the server lists.
 

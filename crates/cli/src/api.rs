@@ -203,6 +203,55 @@ impl Client {
         }))
     }
 
+    /// The active devices that asked to be welcomed again into a
+    /// conversation (decision 0020), from the conversation list.
+    pub async fn conversation_rejoins(
+        &self,
+        token: &str,
+        conversation_id: &str,
+    ) -> Result<Vec<String>, String> {
+        let response = self
+            .http
+            .get(self.endpoint(&["v1", "conversations"])?)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|error| format!("request failed: {error}"))?;
+        let response = Self::checked(response).await?;
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|error| format!("bad conversation list: {error}"))?;
+        Ok(body
+            .as_array()
+            .and_then(|list| {
+                list.iter()
+                    .find(|entry| entry["id"].as_str() == Some(conversation_id))
+                    .and_then(|entry| entry["rejoin"].as_array())
+            })
+            .map(|devices| {
+                devices
+                    .iter()
+                    .filter_map(|device| device.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Ask the other members to welcome this device into a conversation
+    /// again, after it refused a change it saw late (decision 0020).
+    pub async fn request_rejoin(&self, token: &str, conversation_id: &str) -> Result<(), String> {
+        let response = self
+            .http
+            .post(self.endpoint(&["v1", "conversations", conversation_id, "rejoin"])?)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|error| format!("request failed: {error}"))?;
+        Self::checked(response).await?;
+        Ok(())
+    }
+
     pub async fn list_conversations(
         &self,
         token: &str,
@@ -522,10 +571,15 @@ impl Client {
         conversation_id: &str,
         payload: &[u8],
         epoch: u64,
+        rejoined: &[String],
     ) -> Result<Option<String>, String> {
         let mut url = self.endpoint(&["v1", "conversations", conversation_id, "messages"])?;
         url.query_pairs_mut()
             .append_pair("commit_epoch", &epoch.to_string());
+        if !rejoined.is_empty() {
+            url.query_pairs_mut()
+                .append_pair("rejoined", &rejoined.join(","));
+        }
         let response = self
             .http
             .post(url)

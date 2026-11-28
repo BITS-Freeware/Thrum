@@ -76,6 +76,10 @@ pub fn routes(state: AppState) -> Router {
             patch(conversations::rename),
         )
         .route(
+            "/v1/conversations/{conversation_id}/rejoin",
+            post(conversations::request_rejoin),
+        )
+        .route(
             "/v1/conversations/{conversation_id}/invites",
             post(invites::create),
         )
