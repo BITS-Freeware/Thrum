@@ -212,6 +212,39 @@ async fn an_export_holds_only_the_callers_own_traffic() {
     assert!(ids.contains(&own.as_str()), "{ids:?}");
 }
 
+/// What a removed member sent stays on the server until the others have
+/// it, and it is still their own traffic, so their export holds it (P31).
+#[tokio::test]
+async fn an_export_holds_what_the_caller_sent_in_a_conversation_they_left() {
+    let app = TestApp::spawn().await;
+    let alice = user(&app, "alice").await;
+    let _bob = user(&app, "bob").await;
+    let carol = user(&app, "carol").await;
+    let conv = conversation(&app, tok(&alice), &["bob", "carol"]).await;
+    let own = send(&app, tok(&carol), &conv, b"from carol, bob offline").await;
+    let removed = app
+        .delete(
+            &format!("/v1/conversations/{conv}/members/carol"),
+            Some(tok(&alice)),
+        )
+        .await;
+    assert_eq!(removed.status(), 204);
+
+    let doc: Value = app
+        .get("/v1/account/export", Some(tok(&carol)))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = doc["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&own.as_str()), "{ids:?}");
+}
+
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 

@@ -65,6 +65,10 @@ All notable changes to Thrum are documented here. The format follows
 
 ### Fixed
 
+- The export lists the messages the caller sent in a conversation they
+  have since left, which the server keeps until the others have them
+  (#52, decision 0016). It used to list only messages in conversations
+  the caller still belonged to.
 - A commit or message that arrives before a commit it follows is no longer
   dropped (#49, decision 0019). The device used to ignore it, apply the
   earlier commit, and stay an epoch behind for good. `process_incoming`

@@ -222,9 +222,10 @@ struct ExportCursor {
     first: bool,
 }
 
-/// One page of the messages in the caller's conversations that the caller
-/// sent or was sent (not what others were sent before the caller joined),
-/// oldest first, after `after`.
+/// One page of the messages the caller sent or was sent (not what others
+/// were sent before the caller joined), oldest first, after `after`. What
+/// the caller sent counts even in a conversation they have since left: the
+/// server keeps it until the others have it (decision 0016).
 async fn export_page(
     state: &AppState,
     user_id: i64,
@@ -241,8 +242,6 @@ async fn export_page(
                COALESCE(m.sender_name, u.username) AS sender_name,
                CAST({tiebreak} AS BIGINT) AS ord
         FROM messages m
-        JOIN conversation_members cm
-          ON cm.conversation_id = m.conversation_id AND cm.user_id = $1
         JOIN devices d ON d.id = m.sender_device
         JOIN users u ON u.id = d.user_id
         WHERE (
