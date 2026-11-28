@@ -71,13 +71,38 @@ async fn security_headers(request: Request<Body>, next: Next) -> Response {
     response
 }
 
+/// Turn off Nagle's algorithm on an accepted connection. Live frames are
+/// small: with it on, a frame written while the client has not yet
+/// acknowledged the previous one (an `AckOk`, say) waits for that
+/// acknowledgement, which the client's delayed ACK can hold back by tens of
+/// milliseconds. A socket that refuses the option still works, only
+/// slower. Pass it to `ListenerExt::tap_io`.
+pub fn no_delay(stream: &mut tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+}
+
 /// Serve the application on `listener` until it is stopped. Used by the
 /// server binary and by test harnesses.
 pub async fn serve(state: AppState, listener: tokio::net::TcpListener) -> std::io::Result<()> {
+    use axum::serve::ListenerExt as _;
     axum::serve(
-        listener,
+        listener.tap_io(no_delay),
         with_security_headers(routes::routes(state))
             .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn accepted_connections_send_without_delay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        assert!(!accepted.nodelay().unwrap(), "Nagle is on by default");
+        super::no_delay(&mut accepted);
+        assert!(accepted.nodelay().unwrap());
+    }
 }
