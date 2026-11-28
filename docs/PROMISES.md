@@ -141,7 +141,9 @@ is withdrawn, the entry stays with the reason.
   `a_second_device_joins_existing_conversations`; `thrum-cli`
   `rejoin::a_device_that_refuses_a_late_welcome_is_welcomed_again` and
   `a_device_that_refuses_a_late_commit_is_welcomed_again` (a device that
-  refused a change it saw late is brought back, decision 0020).
+  refused a change it saw late is brought back, decision 0020), and
+  `a_device_left_behind_by_a_missed_commit_is_welcomed_again` (a device
+  that missed a commit is brought back, decision 0021).
 - **Could break under**: a username containing `#`; case differences
   between the username in the credential and the one the server lists.
 

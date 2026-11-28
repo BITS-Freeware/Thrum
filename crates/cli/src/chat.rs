@@ -675,6 +675,29 @@ impl Chat {
         format!("left {conversation_id} after refusing a change; asked to be welcomed again")
     }
 
+    /// The line shown when this device found its group behind and asked
+    /// to be welcomed again.
+    fn behind_note(conversation_id: &str) -> String {
+        format!("left {conversation_id} after missing a change; asked to be welcomed again")
+    }
+
+    /// Whether this device's group for a conversation is behind `known`,
+    /// the epoch the server knew before the last catch-up (decision 0021).
+    /// Every commit that took an epoch below it was queued before that
+    /// catch-up for each device of the members of the time, so a group
+    /// still behind missed one: its account was out of the conversation
+    /// then, or the commit was dropped. Nothing will bring it forward.
+    fn left_behind(&self, conversation_id: &str, known: Option<u64>) -> Result<bool, String> {
+        let Some(known) = known else {
+            return Ok(false);
+        };
+        let epoch = self
+            .crypto
+            .group_epoch(conversation_id)
+            .map_err(|error| error.to_string())?;
+        Ok(epoch < known)
+    }
+
     /// Ask to be welcomed into a conversation again after refusing a change
     /// to it, and drop this device's copy of the group, which can no longer
     /// follow the others (decision 0020). An `Err` leaves the refused
@@ -787,7 +810,12 @@ impl Chat {
     /// Everything queued for this device is processed first: planning
     /// against a roster that misses a commit already waiting would commit
     /// a second change in an old epoch and split the group.
+    ///
+    /// A group still behind the epoch the server knew before that catch-up
+    /// has missed a commit that will never come, so the device asks to be
+    /// welcomed again (decision 0021).
     pub async fn sync(&self) -> Result<SyncReport, String> {
+        let epochs = self.client.conversation_epochs(&self.session.token).await?;
         self.catch_up().await?;
         self.top_up_key_packages().await?;
         let mut report = SyncReport::default();
@@ -800,6 +828,11 @@ impl Chat {
                 .has_group(&conversation_id)
                 .map_err(|error| error.to_string())?
             {
+                if self.left_behind(&conversation_id, epochs.get(&conversation_id).copied())? {
+                    self.ask_to_rejoin(&conversation_id).await?;
+                    crate::errln!("{}", Self::behind_note(&conversation_id));
+                    continue;
+                }
                 let part = self.sync_group(&conversation_id, &members, &empty).await?;
                 report.added.extend(part.added);
                 report.removed.extend(part.removed);

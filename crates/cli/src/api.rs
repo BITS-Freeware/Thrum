@@ -176,7 +176,6 @@ impl Client {
         Ok((id, members))
     }
 
-    /// List the caller's conversations as (id, members).
     /// The group epoch the server knows for one of the caller's
     /// conversations (decision 0018), if it knows one.
     pub async fn conversation_epoch(
@@ -184,6 +183,18 @@ impl Client {
         token: &str,
         conversation_id: &str,
     ) -> Result<Option<u64>, String> {
+        Ok(self
+            .conversation_epochs(token)
+            .await?
+            .remove(conversation_id))
+    }
+
+    /// The group epoch the server knows for each of the caller's
+    /// conversations that has one (decision 0018), by conversation id.
+    pub async fn conversation_epochs(
+        &self,
+        token: &str,
+    ) -> Result<std::collections::HashMap<String, u64>, String> {
         let response = self
             .http
             .get(self.endpoint(&["v1", "conversations"])?)
@@ -196,11 +207,16 @@ impl Client {
             .json()
             .await
             .map_err(|error| format!("bad conversation list: {error}"))?;
-        Ok(body.as_array().and_then(|list| {
-            list.iter()
-                .find(|entry| entry["id"].as_str() == Some(conversation_id))
-                .and_then(|entry| entry["epoch"].as_u64())
-        }))
+        Ok(body
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|entry| {
+                        Some((entry["id"].as_str()?.to_string(), entry["epoch"].as_u64()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     /// The active devices that asked to be welcomed again into a

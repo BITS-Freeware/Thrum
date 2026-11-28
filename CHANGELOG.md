@@ -65,6 +65,12 @@ All notable changes to Thrum are documented here. The format follows
 
 ### Fixed
 
+- A device that missed a commit while keeping its leaf no longer stays in
+  an old epoch for good (#55, decision 0021). This can happen when a
+  removal is cut short and the account is added again. `sync` now reads
+  the server's epochs before it catches up. A group still behind after
+  the catch-up asks to be welcomed again, as in decision 0020.
+  `Client::conversation_epochs` lists the epochs.
 - The server turns off Nagle's algorithm on every connection, so a live
   frame is no longer held back while the client's acknowledgement of the
   previous frame is delayed, which took tens of milliseconds on loopback.
