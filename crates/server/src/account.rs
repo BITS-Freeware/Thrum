@@ -88,6 +88,26 @@ pub async fn export(
         .await?;
         let members_list: Vec<String> = members.iter().map(|r| r.get("username")).collect();
 
+        // Requests by this account's devices to be welcomed again.
+        let rejoin_rows = sqlx::query(
+            "SELECT r.device_id, r.requested_at FROM rejoin_requests r
+             JOIN devices d ON d.id = r.device_id
+             WHERE r.conversation_id = $1 AND d.user_id = $2 ORDER BY r.requested_at",
+        )
+        .bind(&conv_id)
+        .bind(user_id)
+        .fetch_all(db)
+        .await?;
+        let rejoin_requests: Vec<serde_json::Value> = rejoin_rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "device_id": r.get::<String, _>("device_id"),
+                    "requested_at": r.get::<i64, _>("requested_at"),
+                })
+            })
+            .collect();
+
         // Owner.
         let owner = sqlx::query(
             "SELECT u.username FROM conversations c2 JOIN users u ON u.id = c2.owner_user_id WHERE c2.id = $1",
@@ -104,6 +124,7 @@ pub async fn export(
             "joined_at": joined_at,
             "members": members_list,
             "owner": owner,
+            "rejoin_requests": rejoin_requests,
         }));
     }
 

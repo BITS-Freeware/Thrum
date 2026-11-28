@@ -45,7 +45,10 @@ content.
    from a later epoch than its group leaves it queued and reconnects, so
    the commits before it come first (decision 0019).
 5. Every device of every member is a member of the MLS group, so all of a
-   user's devices see the same history from the epoch they joined.
+   user's devices see the same history from the epoch they joined. A
+   device that refuses a membership change it saw late asks to be welcomed
+   again, and the next member to sync gives it a fresh leaf (decision
+   0020).
 
 ## What the server can and cannot see
 

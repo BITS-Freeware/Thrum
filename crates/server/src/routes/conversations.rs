@@ -41,6 +41,9 @@ pub struct ConversationInfo {
     /// before the first. A device whose group is behind it has missed
     /// commits, for example because it was removed and added again.
     pub epoch: Option<i64>,
+    /// Active devices of members that asked to be welcomed again, oldest
+    /// request first (decision 0020).
+    pub rejoin: Vec<String>,
 }
 
 /// `POST /v1/conversations`: create a conversation with the caller as its
@@ -132,6 +135,9 @@ pub async fn list(
 pub struct SendQuery {
     /// Set when the payload is an MLS commit: the epoch it was built in.
     pub commit_epoch: Option<u64>,
+    /// With `commit_epoch`: comma-separated device ids this commit welcomes
+    /// back after they asked to rejoin.
+    pub rejoined: Option<String>,
 }
 
 /// `POST /v1/conversations/{conversation_id}/messages`: store an opaque
@@ -167,6 +173,17 @@ pub async fn send_message(
     if member.is_none() {
         return Err(ApiError::not_found());
     }
+    let rejoined: Vec<String> = query
+        .rejoined
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .filter(|device_id| !device_id.is_empty())
+        .map(str::to_string)
+        .collect();
+    if rejoined.len() > MAX_REJOINED {
+        return Err(ApiError::bad_request("too_many_rejoined"));
+    }
     let (message_id, recipients) = messages::store_message(
         &state.db,
         &conversation_id,
@@ -174,6 +191,7 @@ pub async fn send_message(
         &body,
         state.cfg.queued_bytes_per_account,
         query.commit_epoch,
+        &rejoined,
     )
     .await?;
     // Push to live connections right after the message is stored, with no
@@ -335,13 +353,68 @@ pub(crate) async fn conversation_info(
         None => String::new(),
     };
     let members = conversation_members(&state.db, conversation_id).await?;
+    let rejoin = sqlx::query_as::<_, (String,)>(
+        "SELECT r.device_id FROM rejoin_requests r
+         JOIN devices d ON d.id = r.device_id
+         JOIN conversation_members m
+           ON m.conversation_id = r.conversation_id AND m.user_id = d.user_id
+         WHERE r.conversation_id = $1 AND d.revoked_at IS NULL
+         ORDER BY r.requested_at, r.device_id",
+    )
+    .bind(conversation_id)
+    .fetch_all(&state.db)
+    .await?
+    .into_iter()
+    .map(|(device_id,)| device_id)
+    .collect();
     Ok(ConversationInfo {
         id: conversation_id.to_string(),
         name,
         admin,
         members,
         epoch,
+        rejoin,
     })
+}
+
+/// The most devices one commit may say it welcomes back.
+const MAX_REJOINED: usize = 64;
+
+/// `POST /v1/conversations/{conversation_id}/rejoin`: the calling device
+/// refused a membership change it saw late and dropped its copy of the
+/// group; it asks the other members to welcome it again (decision 0020).
+/// Members only; asking again while a request is open keeps the first.
+pub async fn request_rejoin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let authed = auth::authenticate(&state, &headers).await?;
+    state.limiter.check_keyed(
+        crate::ratelimit::Limit::Send,
+        &authed.device_id,
+        state.cfg.messages_per_device_per_minute,
+    )?;
+    let member = sqlx::query_as::<_, (i64,)>(
+        "SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2",
+    )
+    .bind(&conversation_id)
+    .bind(authed.user_id)
+    .fetch_optional(&state.db)
+    .await?;
+    if member.is_none() {
+        return Err(ApiError::not_found());
+    }
+    sqlx::query(
+        "INSERT INTO rejoin_requests (conversation_id, device_id, requested_at)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+    )
+    .bind(&conversation_id)
+    .bind(&authed.device_id)
+    .bind(crate::accounts::now())
+    .execute(&state.db)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Canonical member usernames of one conversation, sorted.

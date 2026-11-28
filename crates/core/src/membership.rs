@@ -176,9 +176,11 @@ pub struct CommitChanges {
 ///   longer a member at all (it left, or was deleted, after committing).
 /// - Every added leaf must be an active device of a member and carry its
 ///   registered signature key.
-/// - A removed leaf must be the committer, a malformed leaf, or a device the
-///   server no longer lists. Only the server decides who leaves, and a
-///   removal that follows it reaches every client the same way.
+/// - A removed leaf must be the committer, a malformed leaf, a device the
+///   server no longer lists, or a device the same commit adds again with a
+///   fresh leaf (a rejoin, decision 0020; the added leaf is checked like any
+///   other). Only the server decides who leaves, and a removal that follows
+///   it reaches every client the same way.
 /// - An update must keep the leaf's identity, and its key when one is bound.
 /// - No two leaves may share an identity once the commit is merged.
 pub fn check_commit(roster: &ServerRoster, changes: &CommitChanges) -> Result<(), String> {
@@ -212,7 +214,11 @@ pub fn check_commit(roster: &ServerRoster, changes: &CommitChanges) -> Result<()
     for leaf in &changes.removed {
         let allowed = leaf.identity == sender.identity
             || !leaf.well_formed()
-            || !roster.lists(&leaf.identity);
+            || !roster.lists(&leaf.identity)
+            || changes
+                .added
+                .iter()
+                .any(|added| added.identity == leaf.identity);
         if !allowed {
             return Err(format!(
                 "removal of {} refused: the server still lists it in this conversation",
@@ -331,6 +337,34 @@ mod tests {
             updated: Vec::new(),
             members_after: after,
         }
+    }
+
+    #[test]
+    fn a_listed_device_may_be_removed_only_when_the_same_commit_adds_it_again() {
+        // A rejoin (decision 0020) replaces bob's leaf with a fresh one.
+        let replace = commit(
+            leaf("alice#a1", 1),
+            vec![leaf("Bob#b1", 2)],
+            vec![leaf("Bob#b1", 2)],
+            vec![leaf("alice#a1", 1), leaf("Bob#b1", 2)],
+        );
+        assert_eq!(check_commit(&roster(), &replace), Ok(()));
+        // Taking bob's leaf out without putting it back is still refused,
+        // and so is a replacement leaf without bob's registered key.
+        let remove = commit(
+            leaf("alice#a1", 1),
+            Vec::new(),
+            vec![leaf("Bob#b1", 2)],
+            vec![leaf("alice#a1", 1)],
+        );
+        assert!(check_commit(&roster(), &remove).is_err());
+        let wrong_key = commit(
+            leaf("alice#a1", 1),
+            vec![leaf("Bob#b1", 7)],
+            vec![leaf("Bob#b1", 2)],
+            vec![leaf("alice#a1", 1), leaf("Bob#b1", 7)],
+        );
+        assert!(check_commit(&roster(), &wrong_key).is_err());
     }
 
     #[test]

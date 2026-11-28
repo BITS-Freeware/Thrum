@@ -88,6 +88,7 @@ async fn a_commit_that_lost_its_epoch_is_dropped() {
             &conv,
             &encode_envelope(&Envelope::mls(&stale.commit)),
             stale.epoch,
+            &[],
         )
         .await
         .expect("send");
@@ -142,6 +143,7 @@ async fn a_commit_whose_reply_was_lost_is_merged_when_it_comes_back() {
             &conv,
             &encode_envelope(&Envelope::mls(&pending.commit)),
             pending.epoch,
+            &[],
         )
         .await
         .expect("send");

@@ -44,6 +44,28 @@ pub fn departed_members(
         .collect()
 }
 
+/// Identities of `username`'s devices to replace with a fresh leaf: in the
+/// group, still active, and listed by the server as having asked to be
+/// welcomed again (decision 0020). Only devices already in the group are
+/// replaced, so a request never lets in a device this user has not
+/// trusted; the caller's own identity is never returned.
+pub fn plan_rejoins(
+    self_identity: &str,
+    group_members: &[String],
+    username: &str,
+    active_device_ids: &[String],
+    rejoin_device_ids: &[String],
+) -> Vec<String> {
+    rejoin_device_ids
+        .iter()
+        .filter(|device_id| active_device_ids.contains(device_id))
+        .map(|device_id| format!("{username}#{device_id}"))
+        .filter(|identity| {
+            identity != self_identity && group_members.iter().any(|member| member == identity)
+        })
+        .collect()
+}
+
 /// Plan adds, pending approvals, and revocations for one account.
 ///
 /// `admit_untrusted` is set for an account the user just explicitly added.
@@ -110,6 +132,27 @@ mod tests {
 
     fn trusted(ids: &[&str]) -> BTreeSet<String> {
         ids.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    #[test]
+    fn only_active_devices_already_in_the_group_are_welcomed_again() {
+        let group = ["alice#laptop".to_string(), "bob#phone".to_string()];
+        let active = ["phone".to_string(), "tablet".to_string()];
+        let asked = [
+            "phone".to_string(),
+            "tablet".to_string(),
+            "watch".to_string(),
+        ];
+        // The tablet is not in the group (a new device waits for trust),
+        // and the watch is no longer active.
+        assert_eq!(
+            plan_rejoins("alice#laptop", &group, "bob", &active, &asked),
+            vec!["bob#phone".to_string()]
+        );
+        assert!(
+            plan_rejoins("bob#phone", &group, "bob", &active, &asked).is_empty(),
+            "a device never replaces itself"
+        );
     }
 
     #[test]
