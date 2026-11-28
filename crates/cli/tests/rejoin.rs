@@ -1,16 +1,20 @@
 //! Rejoin, end to end (decision 0020): a device that refuses a membership
 //! change it saw late drops its copy of the group and asks to be welcomed
 //! again, and the next member to sync replaces its leaf with a fresh one.
+//! A device that finds its group behind the server's epoch does the same
+//! (decision 0021).
 
 mod support;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use support::Server;
 use thrum_cli::api::Client;
 use thrum_cli::chat::Chat;
 use thrum_cli::session::{self, Session};
 use thrum_cli::ws::{RecvOptions, recv};
+use thrum_core::envelope::{Envelope, encode_envelope};
+use thrum_core::mls::DeviceCrypto;
 
 const PASSWORD: &str = "correct horse battery";
 
@@ -25,6 +29,22 @@ async fn user(client: &Client, dir: &Path, username: &str) -> (Chat, Session) {
     let chat = Chat::open(client.clone(), session.clone(), &path).expect("open");
     chat.top_up_key_packages().await.expect("key packages");
     (chat, session)
+}
+
+/// Another device of an account that already exists.
+async fn device(client: &Client, dir: &Path, username: &str, name: &str) -> (Chat, PathBuf) {
+    let session = client.login(username, PASSWORD, name).await.expect("login");
+    let path = dir.join(format!("{username}-{name}.json"));
+    session::save(&path, &session).expect("save session");
+    let chat = Chat::open(client.clone(), session, &path).expect("open");
+    chat.top_up_key_packages().await.expect("key packages");
+    (chat, path)
+}
+
+fn mls_dir(state_file: &Path) -> PathBuf {
+    let mut name = state_file.as_os_str().to_os_string();
+    name.push(".mls");
+    PathBuf::from(name)
 }
 
 async fn drain(chat: &Chat) {
@@ -150,4 +170,102 @@ async fn a_device_that_refuses_a_late_commit_is_welcomed_again() {
     let reply = bob.send_text(&conv, "hi").await.expect("send");
     drain(&alice).await;
     assert!(alice.find_message(&reply).is_some(), "alice reads bob");
+}
+
+/// Alice removes bob, who has two devices. The server removal comes first,
+/// and of the two removal commits only the phone's reaches the server, so
+/// neither of bob's devices gets it. Bob is added again before anyone
+/// removes the laptop's leaf, so the laptop keeps its leaf but has missed
+/// a commit, and every later one is too early for it. Its next sync finds
+/// its group behind the server's epoch and asks to be welcomed again.
+#[tokio::test]
+async fn a_device_left_behind_by_a_missed_commit_is_welcomed_again() {
+    let server = Server::spawn().await;
+    let client = Client::new(server.base.clone());
+    let dir = tempfile::tempdir().expect("dir");
+    let (alice, alice_session) = user(&client, dir.path(), "alice").await;
+    let alice_path = dir.path().join("alice.json");
+    let (laptop, laptop_session) = user(&client, dir.path(), "bob").await;
+    let (phone, _) = device(&client, dir.path(), "bob", "phone").await;
+    let conv = alice
+        .create_conversation(&["bob".into()], "")
+        .await
+        .expect("create");
+    drain(&laptop).await;
+    drain(&phone).await;
+    assert_eq!(alice.group_members(&conv).expect("group").len(), 3);
+
+    // The server half of the removal, then one of its two commits.
+    client
+        .remove_member(&alice_session.token, &conv, "bob")
+        .await
+        .expect("server removal");
+    drop(alice);
+    let offline = DeviceCrypto::load(&mls_dir(&alice_path)).expect("alice keys");
+    let pending = offline
+        .stage_remove_member(&conv, phone.identity())
+        .expect("stage");
+    let taken = client
+        .send_commit(
+            &alice_session.token,
+            &conv,
+            &encode_envelope(&Envelope::mls(&pending.commit)),
+            pending.epoch,
+            &[],
+        )
+        .await
+        .expect("send");
+    assert!(taken.is_some(), "the server took the phone's removal");
+    offline.confirm_commit(&conv).expect("confirm");
+    offline.save(&mls_dir(&alice_path)).expect("save");
+    drop(offline);
+
+    let alice = Chat::open(client.clone(), alice_session.clone(), &alice_path).expect("reopen");
+    alice
+        .add_members(&conv, &["bob".into()])
+        .await
+        .expect("add bob again");
+    drain(&phone).await;
+    assert_eq!(phone.group_members(&conv).expect("phone joined").len(), 3);
+    drain(&laptop).await;
+    assert!(
+        laptop.group_members(&conv).is_ok(),
+        "the laptop still holds its old group"
+    );
+
+    laptop.sync().await.expect("sync");
+    assert!(
+        laptop.group_members(&conv).is_err(),
+        "the laptop dropped its group, which was behind"
+    );
+    assert_eq!(
+        client
+            .conversation_rejoins(&alice.session.token, &conv)
+            .await
+            .expect("list"),
+        vec![laptop_session.device_id.clone()],
+        "the laptop asked to be welcomed again"
+    );
+
+    alice.sync().await.expect("sync");
+    drain(&laptop).await;
+    drain(&phone).await;
+    assert_eq!(laptop.group_members(&conv).expect("rejoined").len(), 3);
+    let hello = alice.send_text(&conv, "back again").await.expect("send");
+    drain(&laptop).await;
+    drain(&phone).await;
+    assert!(
+        laptop.find_message(&hello).is_some(),
+        "the laptop reads alice"
+    );
+    assert!(
+        phone.find_message(&hello).is_some(),
+        "the phone reads alice"
+    );
+    let reply = laptop.send_text(&conv, "hi").await.expect("send");
+    drain(&alice).await;
+    assert!(
+        alice.find_message(&reply).is_some(),
+        "alice reads the laptop"
+    );
 }

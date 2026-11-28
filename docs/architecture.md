@@ -48,7 +48,8 @@ content.
    user's devices see the same history from the epoch they joined. A
    device that refuses a membership change it saw late asks to be welcomed
    again, and the next member to sync gives it a fresh leaf (decision
-   0020).
+   0020). So does a device whose group `sync` finds behind the epoch the
+   server knows (decision 0021).
 
 ## What the server can and cannot see
 
