@@ -370,7 +370,9 @@ is withdrawn, the entry stays with the reason.
 
 - **Source**: decision 0010 (Export).
 - **Checked by**: Partial. `thrum-server` `account::export_empty_account`,
-  `export_requires_auth`. Gap: no test exports an account with devices,
+  `export_requires_auth`;
+  `membership_policy::an_export_holds_only_the_callers_own_traffic` and
+  `an_export_holds_what_the_caller_sent_in_a_conversation_they_left`. Gap: no test exports an account with devices,
   conversations, messages and blobs and compares it with the database.
 - **Could break under**: a table added later and missed by the export.
 

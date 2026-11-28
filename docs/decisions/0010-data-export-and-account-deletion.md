@@ -16,9 +16,10 @@ server knows about the calling user:
 - `devices`: id, label, creation and revocation times;
 - `conversations`: id, name, creation time, when the user joined, the
   member list and the owner, for every conversation the user belongs to;
-- `messages`: the messages the user's devices sent or were sent in those
-  conversations — id, conversation, sender name, time, and the payload the
-  server stored (decision 0016; this used to be every stored message);
+- `messages`: the messages the user's devices sent, including in a
+  conversation the user has since left, and the ones queued for the user's
+  devices: id, conversation, sender name, time, and the payload the server
+  stored (decision 0016; this used to be every stored message);
 - `blobs`: the user's uploaded attachments as id, size, and timestamps.
 
 Message payloads are exported exactly as stored: ciphertext. The server
