@@ -1,5 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
+use axum::serve::ListenerExt as _;
 use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -81,7 +82,7 @@ async fn main() {
 
     println!("thrum-server listening on {addr}");
     axum::serve(
-        listener,
+        listener.tap_io(thrum_server::no_delay),
         thrum_server::with_security_headers(router)
             .into_make_service_with_connect_info::<SocketAddr>(),
     )

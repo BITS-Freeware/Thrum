@@ -65,6 +65,9 @@ All notable changes to Thrum are documented here. The format follows
 
 ### Fixed
 
+- The server turns off Nagle's algorithm on every connection, so a live
+  frame is no longer held back while the client's acknowledgement of the
+  previous frame is delayed, which took tens of milliseconds on loopback.
 - The export lists the messages the caller sent in a conversation they
   have since left, which the server keeps until the others have them
   (#52, decision 0016). It used to list only messages in conversations
