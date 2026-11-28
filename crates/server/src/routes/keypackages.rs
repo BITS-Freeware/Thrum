@@ -33,6 +33,12 @@ const ROLE_HEADER: &str = "x-thrum-key-package-role";
 /// A package is one-time unless `x-thrum-key-package-role: last-resort`.
 /// One-time stock is capped. A new last-resort package replaces the old one
 /// and is not counted toward the cap.
+///
+/// A one-time package is stored once (decision 0022). Uploading it again
+/// while it is stored answers `200` with its id and stores nothing; after
+/// it was handed out, `409 key_package_already_used`. Otherwise a repeated
+/// request would let two members add the device with the same package,
+/// and the device could open only the first welcome.
 pub async fn upload(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -63,6 +69,35 @@ pub async fn upload(
             .execute(&mut *tx)
             .await?;
     } else {
+        use sha2::Digest as _;
+        let content_hash = auth::hex_encode(&sha2::Sha256::digest(&body));
+        let first = sqlx::query(
+            "INSERT INTO key_package_uploads (device_id, content_hash, uploaded_at)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(&authed.device_id)
+        .bind(&content_hash)
+        .bind(accounts::now())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if !first {
+            let stored: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM key_packages
+                 WHERE device_id = $1 AND last_resort = 0 AND content = $2
+                 LIMIT 1",
+            )
+            .bind(&authed.device_id)
+            .bind(&body[..])
+            .fetch_optional(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return match stored {
+                Some(id) => Ok((StatusCode::OK, Json(json!({ "id": id })))),
+                None => Err(ApiError::conflict("key_package_already_used")),
+            };
+        }
         let (count,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM key_packages WHERE device_id = $1 AND last_resort = 0",
         )

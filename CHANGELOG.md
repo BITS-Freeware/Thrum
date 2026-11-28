@@ -65,6 +65,13 @@ All notable changes to Thrum are documented here. The format follows
 
 ### Fixed
 
+- The server no longer hands out a key package twice when it was
+  uploaded twice (#57, decision 0022). A repeated upload used to store a
+  second copy, so two members could add the device with the same package
+  and the device could open only one welcome. The server now lists the
+  SHA-256 of every one-time package a device uploads. Uploading one again
+  answers `200` with the stored copy's id, or
+  `409 key_package_already_used` once it was handed out.
 - A device that missed a commit while keeping its leaf no longer stays in
   an old epoch for good (#55, decision 0021). This can happen when a
   removal is cut short and the account is added again. `sync` now reads

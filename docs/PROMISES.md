@@ -201,10 +201,13 @@ is withdrawn, the entry stays with the reason.
   `key_packages_need_auth_and_respect_limits`,
   `key_package_stock_is_capped_and_last_resort_survives_drain`,
   `key_package_fetch_is_rate_limited_per_caller_and_device`,
-  `revoked_device_key_packages_are_unfetchable`; `thrum-core`
-  `mls::tests::last_resort_key_package_joins_a_second_group`.
+  `revoked_device_key_packages_are_unfetchable`,
+  `a_key_package_uploaded_twice_is_handed_out_once` (a one-time package
+  goes out once, however often it was uploaded; decision 0022);
+  `thrum-core` `mls::tests::last_resort_key_package_joins_a_second_group`.
 - **Could break under**: concurrent fetches racing the last one-time
-  package; uploads racing the cap; PostgreSQL ordering differences.
+  package; uploads racing the cap; PostgreSQL ordering differences; a
+  repeated upload of a package stored before decision 0022.
 
 ## Accounts and sessions
 

@@ -448,3 +448,56 @@ async fn a_device_lists_and_withdraws_only_its_own_key_packages() {
     assert_eq!(stock["count"], 0);
     assert_eq!(stock["last_resort"], true);
 }
+
+/// A repeated upload, such as a request sent again after its response was
+/// lost, must not store the package twice: two members could then add the
+/// device with the same package, and it could open only the first welcome
+/// (decision 0022).
+#[tokio::test]
+async fn a_key_package_uploaded_twice_is_handed_out_once() {
+    let app = TestApp::spawn().await;
+    register(&app, "alice", "correct horse battery").await;
+    let alice = login(&app, "alice", "correct horse battery", "laptop").await;
+    let token = alice["token"].as_str().expect("token").to_string();
+    let device_id = alice["device_id"].as_str().expect("device id").to_string();
+    let package = key_package(&alice);
+    let upload = || {
+        app.client
+            .post(app.url("/v1/key-packages"))
+            .bearer_auth(&token)
+            .body(package.clone())
+            .send()
+    };
+
+    let first = upload().await.expect("upload");
+    assert_eq!(first.status(), 201);
+    let first: serde_json::Value = first.json().await.expect("json");
+    let again = upload().await.expect("upload again");
+    assert_eq!(again.status(), 200, "a repeat stores nothing");
+    let again: serde_json::Value = again.json().await.expect("json");
+    assert_eq!(again["id"], first["id"], "and names the stored copy");
+    let stock: serde_json::Value = app
+        .get("/v1/key-packages/count", Some(&token))
+        .await
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(stock["count"], 1);
+
+    register(&app, "bob", "correct horse battery").await;
+    let bob = login(&app, "bob", "correct horse battery", "phone").await;
+    let bob_token = bob["token"].as_str().expect("token");
+    let path = format!("/v1/devices/{device_id}/key-package");
+    let fetch = || app.get(&path, Some(bob_token));
+    let fetched = fetch().await;
+    assert_eq!(fetched.status(), 200);
+    assert_eq!(&fetched.bytes().await.expect("bytes")[..], &package[..]);
+    assert_eq!(fetch().await.status(), 404, "handed out once");
+
+    // Arriving after the package was handed out, the repeat is refused.
+    let late = upload().await.expect("late upload");
+    assert_eq!(late.status(), 409);
+    let late: serde_json::Value = late.json().await.expect("json");
+    assert_eq!(late["error"], "key_package_already_used");
+    assert_eq!(fetch().await.status(), 404, "still handed out once");
+}
