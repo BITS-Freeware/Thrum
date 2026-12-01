@@ -56,6 +56,10 @@ All notable changes to Thrum are documented here. The format follows
   note instead of the full warning, which now appears only when an
   operator chose a non-loopback address.
 
+- `curve25519-dalek` 5.x moves to 5.1.0 for RUSTSEC-2026-0620 (AVX-512
+  backend). The 4.1.3 copy has no fixed release and is recorded in
+  `deny.toml`: its AVX-512 backend needs a nightly compiler, and Thrum
+  builds on stable.
 - `object_store` moves to 0.14 and `url` to 2.5.9, which clears the
   advisories on `quick-xml` (S3 responses) and `url`. `deny.toml` records
   why each remaining advisory does not reach Thrum, and CI runs

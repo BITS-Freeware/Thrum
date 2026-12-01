@@ -31,6 +31,11 @@ ignore = [
     # proc-macro-error2 is unmaintained; a build-time macro in OpenMLS's
     # crypto dependencies.
     { id = "RUSTSEC-2026-0173", reason = "unmaintained build-time macro; no known vulnerability" },
+    # curve25519-dalek 4.1.3 (via ed25519-dalek): wrong results from the
+    # AVX-512 backend, which 4.x selects only when built on nightly. Thrum
+    # pins stable Rust and sets no backend cfg, so the serial or AVX2
+    # backend runs. There is no fixed 4.x; the 5.x copy is on 5.1.0.
+    { id = "RUSTSEC-2026-0620", reason = "4.x AVX-512 backend needs nightly; Thrum builds on stable" },
 ]
 
 [licenses]
