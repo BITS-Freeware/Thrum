@@ -114,7 +114,8 @@ because browsers only allow same-origin API calls).
 ## Configuration
 
 All configuration is through environment variables; anything unset falls
-back to the default shown.
+back to the default shown. A value the server cannot use stops it at
+startup with an error naming the variable (exit status 2).
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

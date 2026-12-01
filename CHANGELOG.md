@@ -41,7 +41,10 @@ All notable changes to Thrum are documented here. The format follows
 - The server refuses to start on a configuration value it cannot use (a
   number that does not parse, an unknown `THRUM_BLOB_BACKEND`, or a bad
   `THRUM_TRUSTED_PROXIES` entry) and names the variable, instead of
-  falling back to a default.
+  falling back to a default. This covers `THRUM_PORT`, which used to fall
+  back to 8080, and `THRUM_BIND`, which used to panic. `thrum-server
+  healthcheck` reads both the same way and exits 2 on a bad value, so a
+  mistyped port no longer looks healthy.
 - The Compose file drops every capability the entrypoint does not need,
   sets `no-new-privileges`, keeps the root filesystem read-only and limits
   the number of processes. The server runs with no capabilities, and the
@@ -65,6 +68,11 @@ All notable changes to Thrum are documented here. The format follows
 
 ### Fixed
 
+- Login and `DELETE /v1/account` apply the registration password rules
+  (8 to 1024 bytes, no NUL). A password outside them is `400
+  invalid_password`; it used to be `401 invalid_credentials` after a full
+  Argon2 check and counted toward the login lockout. The deletion body has
+  the same 16 KiB cap as login, instead of the 2 MiB default.
 - The server no longer hands out a key package twice when it was
   uploaded twice (#57, decision 0022). A repeated upload used to store a
   second copy, so two members could add the device with the same package

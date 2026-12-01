@@ -190,3 +190,35 @@ async fn the_health_check_dials_the_bound_address() {
     assert!(healthy, "the check never reached the bound address");
     assert!(!loopback, "nothing listens on 127.0.0.1 here");
 }
+
+/// A mistyped port or bind address stops the server and the health check
+/// with a configuration error naming the variable, instead of falling back
+/// to port 8080 or panicking.
+#[test]
+fn a_bad_port_or_bind_address_is_a_configuration_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, value) in [
+        ("THRUM_PORT", "not-a-port"),
+        ("THRUM_PORT", "8080x"),
+        ("THRUM_BIND", "nope"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thrum-server"));
+        command
+            .env("THRUM_DB", dir.path().join("thrum.sqlite"))
+            .env("THRUM_BLOB_DIR", dir.path().join("blobs"))
+            .env("THRUM_PORT", free_port().to_string())
+            .env_remove("THRUM_BIND")
+            .env_remove("THRUM_WEB_DIR")
+            .env(name, value);
+        let output = command.output().expect("run server");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{name}={value}: {stderr}");
+        assert!(stderr.contains(name), "{stderr}");
+        assert!(!stderr.contains("panicked"), "{stderr}");
+
+        let output = command.arg("healthcheck").output().expect("run check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{name}={value}: {stderr}");
+        assert!(stderr.contains(name), "{stderr}");
+    }
+}

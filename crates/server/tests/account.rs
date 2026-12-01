@@ -74,7 +74,7 @@ async fn delete_account_wrong_password() {
         .client
         .delete(app.url("/v1/account"))
         .bearer_auth(&token)
-        .json(&serde_json::json!({ "password": "wrong" }))
+        .json(&serde_json::json!({ "password": "a wrong password" }))
         .send()
         .await
         .expect("delete request");

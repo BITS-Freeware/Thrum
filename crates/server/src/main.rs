@@ -24,19 +24,11 @@ async fn main() {
     let db_url = std::env::var("THRUM_DB").unwrap_or_else(|_| "thrum.sqlite".to_string());
     let state = open_database(&db_url, cfg).await;
     spawn_sweeper(state.clone());
-    let port: u16 = std::env::var("THRUM_PORT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(8080);
-    let bind: IpAddr = match std::env::var("THRUM_BIND") {
-        Ok(value) => value
-            .parse()
-            .unwrap_or_else(|error| panic!("bad THRUM_BIND {value:?}: {error}")),
-        // Loopback unless the operator opts in. The container image sets
-        // THRUM_BIND=0.0.0.0 because the process has to accept the proxy's
-        // connection from outside the network namespace.
-        Err(_) => IpAddr::from([127, 0, 0, 1]),
-    };
+    // THRUM_BIND is loopback unless the operator opts in. The container
+    // image sets THRUM_BIND=0.0.0.0 because the process has to accept the
+    // proxy's connection from outside the network namespace.
+    let port = state.cfg.port;
+    let bind = state.cfg.bind;
     // The container image sets THRUM_BIND and records the same value in
     // THRUM_IMAGE_BIND. A bind that is still the image's own default gets a
     // one-line note instead of the full warning, so the warning means
@@ -133,19 +125,22 @@ async fn open_database(db_url: &str, cfg: Config) -> AppState {
 
 async fn healthcheck() -> i32 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let port: u16 = std::env::var("THRUM_PORT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(8080);
+    // The same parsing as the server, so a mistyped port or address fails
+    // the check instead of probing the default.
+    let cfg = match Config::from_env() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            eprintln!("error: bad configuration: {error}");
+            return 2;
+        }
+    };
+    let port = cfg.port;
     // Dial the address the server binds; a wildcard bind answers on
     // loopback.
-    let host: std::net::IpAddr = match std::env::var("THRUM_BIND")
-        .ok()
-        .and_then(|value| value.parse::<std::net::IpAddr>().ok())
-    {
-        Some(ip) if ip.is_unspecified() && ip.is_ipv6() => std::net::Ipv6Addr::LOCALHOST.into(),
-        Some(ip) if !ip.is_unspecified() => ip,
-        _ => std::net::Ipv4Addr::LOCALHOST.into(),
+    let host: IpAddr = match cfg.bind {
+        ip if ip.is_unspecified() && ip.is_ipv6() => std::net::Ipv6Addr::LOCALHOST.into(),
+        ip if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+        ip => ip,
     };
     let check = async {
         let mut stream = tokio::net::TcpStream::connect((host, port)).await.ok()?;

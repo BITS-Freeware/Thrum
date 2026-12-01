@@ -5,6 +5,7 @@
 //! self-hosted install.
 
 use std::env;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// The repository operators offer when `THRUM_SOURCE_URL` is unset.
 pub const DEFAULT_SOURCE_URL: &str = "https://github.com/BITS-Freeware/Thrum";
@@ -13,6 +14,11 @@ pub const DEFAULT_SOURCE_URL: &str = "https://github.com/BITS-Freeware/Thrum";
 /// a setting says otherwise.
 #[derive(Clone)]
 pub struct Config {
+    /// Address the server listens on (`THRUM_BIND`). Loopback unless the
+    /// operator opts in.
+    pub bind: IpAddr,
+    /// Port the server listens on (`THRUM_PORT`).
+    pub port: u16,
     /// Maximum registration attempts per IP per minute.
     pub register_per_minute: u32,
     /// Maximum login attempts per IP per minute.
@@ -86,6 +92,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 8080,
             register_per_minute: 20,
             login_per_minute: 60,
             login_per_account_per_minute: 10,
@@ -154,6 +162,7 @@ impl Config {
                     })
                 };
             }
+            num!("THRUM_PORT", cfg.port);
             num!("THRUM_REGISTER_PER_MINUTE", cfg.register_per_minute);
             num!("THRUM_LOGIN_PER_MINUTE", cfg.login_per_minute);
             num!(
@@ -206,6 +215,13 @@ impl Config {
             num!("THRUM_DAILY_UPLOAD_BYTES", cfg.daily_upload_bytes);
             num!("THRUM_BLOB_RETENTION_SECONDS", cfg.blob_retention_seconds);
             num!("THRUM_DB_CONNECT_WAIT_SECONDS", cfg.db_connect_wait_seconds);
+        }
+
+        if let Some(value) = get("THRUM_BIND") {
+            match value.trim().parse() {
+                Ok(bind) => cfg.bind = bind,
+                Err(_) => errors.push(format!("THRUM_BIND={value:?} is not an IP address")),
+            }
         }
 
         if let Some(value) = get("THRUM_TRUSTED_PROXIES") {
@@ -267,6 +283,8 @@ impl std::fmt::Debug for Config {
             "(set)"
         };
         f.debug_struct("Config")
+            .field("bind", &self.bind)
+            .field("port", &self.port)
             .field("register_per_minute", &self.register_per_minute)
             .field("login_per_minute", &self.login_per_minute)
             .field(
@@ -364,6 +382,23 @@ mod tests {
         assert!(error.contains("THRUM_ATTACHMENT_MAX_BYTES"), "{error}");
         assert!(error.contains("THRUM_BLOB_BACKEND"), "{error}");
         assert!(error.contains("THRUM_TRUSTED_PROXIES"), "{error}");
+    }
+
+    #[test]
+    fn the_listen_address_is_parsed_like_every_other_setting() {
+        let cfg = with(&[("THRUM_PORT", " 9090 "), ("THRUM_BIND", "0.0.0.0")]).unwrap();
+        assert_eq!(cfg.port, 9090);
+        assert_eq!(cfg.bind, IpAddr::from([0, 0, 0, 0]));
+        let cfg = with(&[]).unwrap();
+        assert_eq!(cfg.port, 8080);
+        assert!(cfg.bind.is_loopback());
+
+        for port in ["not-a-port", "70000", ""] {
+            let error = with(&[("THRUM_PORT", port)]).unwrap_err();
+            assert!(error.contains("THRUM_PORT"), "{error}");
+        }
+        let error = with(&[("THRUM_BIND", "localhost")]).unwrap_err();
+        assert!(error.contains("THRUM_BIND"), "{error}");
     }
 
     #[test]

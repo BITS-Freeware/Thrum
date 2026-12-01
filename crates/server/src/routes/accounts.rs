@@ -64,6 +64,8 @@ pub async fn register(
 }
 
 /// `POST /v1/sessions`: log in, creating a new device with its own token.
+/// A password outside the registration rules is `400 invalid_password` and
+/// does not count as a failed login.
 pub async fn login(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -75,6 +77,9 @@ pub async fn login(
         Limit::Login,
         state.cfg.login_per_minute,
     )?;
+    // No registered password breaks these rules, so such a guess is refused
+    // as malformed and costs neither an Argon2 run nor a lockout step.
+    accounts::validate_password(&body.password)?;
     let client = client_addr(&state, addr.ip(), &headers);
     let account = account_key(&body.username);
     state.limiter.check_login(&account, client, &state.cfg)?;
@@ -141,7 +146,8 @@ pub async fn export(
 ///
 /// The password check counts toward the same per-address lockout and
 /// account ceiling as login, so a stolen token is not an unlimited password
-/// oracle.
+/// oracle. A password outside the registration rules is refused as
+/// `invalid_password` before it is checked, as on login.
 pub async fn delete_account(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -149,6 +155,7 @@ pub async fn delete_account(
     Json(body): Json<account::DeleteAccountBody>,
 ) -> Result<StatusCode, ApiError> {
     let authed = auth::authenticate(&state, &headers).await?;
+    accounts::validate_password(&body.password)?;
     let client = client_addr(&state, addr.ip(), &headers);
     let account = account_key(&authed.username);
     state.limiter.check_login(&account, client, &state.cfg)?;
