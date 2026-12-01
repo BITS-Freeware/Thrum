@@ -18,8 +18,9 @@ use serde_json::json;
 
 use crate::state::AppState;
 
-/// Largest register or login body. Names are at most 32 bytes and labels
-/// short, so anything bigger is refused before it reaches a limiter.
+/// Largest register, login or account-deletion body. Names are at most 32
+/// bytes, passwords 1024 and labels short, so anything bigger is refused
+/// before it reaches a limiter.
 const AUTH_BODY_LIMIT: usize = 16 * 1024;
 
 /// All application routes, bound to `state`.
@@ -37,7 +38,10 @@ pub fn routes(state: AppState) -> Router {
         )
         .route("/v1/sessions/current", delete(accounts::logout))
         .route("/v1/account/export", get(accounts::export))
-        .route("/v1/account", delete(accounts::delete_account))
+        .route(
+            "/v1/account",
+            delete(accounts::delete_account).layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT)),
+        )
         .route("/v1/devices", get(devices::list))
         .route("/v1/devices/{device_id}", delete(devices::revoke))
         .route("/v1/users/{username}/devices", get(devices::list_active))

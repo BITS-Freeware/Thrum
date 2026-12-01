@@ -311,3 +311,54 @@ async fn oversized_login_bodies_are_refused() {
         assert_eq!(response.status(), 413, "{path}");
     }
 }
+
+/// Passwords outside the registration rules (8 to 1024 bytes, no NUL) are
+/// refused as malformed on login and account deletion too, without an
+/// Argon2 run or a step toward the lockout, and the deletion body has the
+/// same size cap as login.
+#[tokio::test]
+async fn malformed_passwords_are_refused_before_they_are_checked() {
+    let app = TestApp::spawn().await;
+    register(&app, "alice", "correct horse battery").await;
+    let long = "x".repeat(2000);
+    for password in [long.as_str(), "correct\0horse", "short"] {
+        for _ in 0..6 {
+            let response = app
+                .post_json(
+                    "/v1/sessions",
+                    &json!({ "username": "alice", "password": password }),
+                )
+                .await;
+            assert_eq!(response.status(), 400);
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["error"], "invalid_password");
+        }
+    }
+    let session = common::login(&app, "alice", "correct horse battery", "laptop").await;
+    let token = session["token"].as_str().unwrap();
+    let delete = async |password: &str| {
+        app.client
+            .delete(app.url("/v1/account"))
+            .bearer_auth(token)
+            .json(&json!({ "password": password }))
+            .send()
+            .await
+            .expect("delete")
+    };
+    let huge = "x".repeat(1536 * 1024);
+    for password in [long.as_str(), "correct\0horse", huge.as_str()] {
+        for _ in 0..6 {
+            let response = delete(password).await;
+            let status = response.status().as_u16();
+            if password.len() > 16 * 1024 {
+                assert_eq!(status, 413);
+            } else {
+                assert_eq!(status, 400);
+                let body: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(body["error"], "invalid_password");
+            }
+        }
+    }
+    // None of that counted toward the lockout.
+    assert_eq!(delete("correct horse battery").await.status(), 204);
+}
