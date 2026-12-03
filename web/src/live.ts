@@ -22,6 +22,9 @@ export class LiveConnection {
    * the processing chain, so every frame before it has been handled.
    */
   private drained = false;
+  /** When the current socket opened (`Date.now()`); the server reads the
+   * queue it sends after this, once the socket authenticates. */
+  private openedAt = 0;
 
   constructor(
     private readonly session: CryptoSession,
@@ -37,28 +40,56 @@ export class LiveConnection {
     this.connect();
   }
 
-  /** Resolves once every frame received so far has been handled. */
-  idle(): Promise<void> {
-    return this.processing;
-  }
-
   /**
-   * Resolves once the server's queue for this device has been applied: the
-   * current connection's `caught_up` frame has been reached and every
-   * frame before it handled. While the socket is still connecting or
-   * reconnecting it keeps waiting. It gives up after a few seconds, so a
-   * server that cannot be reached does not stall callers.
+   * Resolves once a connection opened at or after `since` (a `Date.now()`
+   * value) has applied the server's queue for this device: its
+   * `caught_up` frame has been reached and every frame before it handled.
+   * Every message the server stored before `since` was in that queue or
+   * came before it. A connection opened earlier is replaced by a new one
+   * first. While the socket is connecting it keeps waiting, and it throws
+   * after `timeoutMs`, so callers never act on a queue that was not applied.
    */
-  async caughtUp(): Promise<void> {
-    const giveUpAt = Date.now() + 5000;
+  async catchUp(since: number, timeoutMs = 20_000): Promise<void> {
+    if (this.closed) throw new Error("not connected to the server");
+    const socket = this.socket;
+    if (socket && socket.readyState === WebSocket.OPEN && this.openedAt < since) {
+      this.replace();
+    }
+    const giveUpAt = Date.now() + timeoutMs;
     while (!this.closed && Date.now() < giveUpAt) {
-      const socket = this.socket;
-      if (this.drained && socket && socket.readyState === WebSocket.OPEN) {
+      const current = this.socket;
+      if (
+        this.drained &&
+        current &&
+        current.readyState === WebSocket.OPEN &&
+        this.openedAt >= since
+      ) {
         await this.processing;
         return;
       }
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
+    throw new Error("could not catch up with the server; try again");
+  }
+
+  /**
+   * Resolves once the current connection has applied the queue the server
+   * held when it connected; throws after `timeoutMs`.
+   */
+  caughtUp(timeoutMs = 20_000): Promise<void> {
+    return this.catchUp(0, timeoutMs);
+  }
+
+  /** Drop the current socket and open a new one at once. */
+  private replace(): void {
+    const old = this.socket;
+    this.socket = null;
+    this.drained = false;
+    if (old) {
+      old.onclose = null;
+      old.close();
+    }
+    this.connect();
   }
 
   stop(): void {
@@ -77,6 +108,7 @@ export class LiveConnection {
     const socket = new WebSocket(url);
     this.socket = socket;
     socket.onopen = () => {
+      this.openedAt = Date.now();
       this.drained = false;
       this.reconnectDelayMs = 1000;
       this.onChange(true);

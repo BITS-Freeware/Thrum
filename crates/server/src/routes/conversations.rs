@@ -75,7 +75,11 @@ pub async fn create(
     member_ids.dedup();
     let mut everyone = member_ids.clone();
     everyone.push(authed.user_id);
-    blocked_among(&state, &everyone, &[]).await?;
+    // The conversation does not exist until this request creates it, so no
+    // other membership change can overlap this check.
+    let mut conn = state.db.acquire().await?;
+    blocked_among(&mut conn, &everyone, &[]).await?;
+    drop(conn);
     if group_too_large(state.cfg.max_group_members, member_ids.len() + 1) {
         return Err(ApiError::bad_request("group_too_large"));
     }
@@ -220,12 +224,17 @@ pub(crate) fn group_too_large(max_members: u32, size: usize) -> bool {
     max_members > 0 && size > max_members as usize
 }
 
-/// Validate a group name: bounded length, no control characters.
+/// Validate a group name: bounded length, no control characters and no
+/// characters that change text direction, so a name cannot reorder itself
+/// or the text around it where clients show it.
 fn validate_name(raw: &str) -> Result<String, ApiError> {
     if raw.len() > MAX_NAME_BYTES {
         return Err(ApiError::bad_request("name_too_long"));
     }
-    if raw.chars().any(char::is_control) {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || thrum_core::text::is_direction_control(c))
+    {
         return Err(ApiError::bad_request("invalid_name"));
     }
     Ok(raw.trim().to_string())
@@ -233,8 +242,13 @@ fn validate_name(raw: &str) -> Result<String, ApiError> {
 
 /// Fail with 403 when any newcomer and any other person in the resulting
 /// group block each other, either way, or two newcomers do (decision 0007).
+///
+/// Adds and redemptions call it on their transaction after
+/// [`lock_conversation`], with the members read under that lock, so two
+/// people who block each other cannot join one group through overlapping
+/// requests.
 pub(crate) async fn blocked_among(
-    state: &AppState,
+    conn: &mut sqlx::AnyConnection,
     newcomers: &[i64],
     others: &[i64],
 ) -> Result<(), ApiError> {
@@ -253,7 +267,7 @@ pub(crate) async fn blocked_among(
     for id in newcomers {
         query = query.bind(id);
     }
-    let pairs = query.fetch_all(&state.db).await?;
+    let pairs = query.fetch_all(&mut *conn).await?;
     let in_group = |id: i64| newcomers.contains(&id) || others.contains(&id);
     let joins_newcomer = |a: i64, b: i64| {
         (newcomers.contains(&a) && in_group(b)) || (newcomers.contains(&b) && in_group(a))
@@ -280,19 +294,6 @@ pub(crate) async fn lock_conversation(
             .rows_affected()
             > 0,
     )
-}
-
-/// The user ids of a conversation's members.
-pub(crate) async fn member_ids(
-    state: &AppState,
-    conversation_id: &str,
-) -> Result<Vec<i64>, ApiError> {
-    Ok(sqlx::query_scalar::<_, i64>(
-        "SELECT user_id FROM conversation_members WHERE conversation_id = $1",
-    )
-    .bind(conversation_id)
-    .fetch_all(&state.db)
-    .await?)
 }
 
 /// Fail unless `user_id` is the conversation's admin: 403 for a member who

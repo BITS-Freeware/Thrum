@@ -6,6 +6,7 @@
 import { Api, ApiError } from "./api";
 import { LiveConnection } from "./live";
 import { CryptoSession } from "./session";
+import { clean, cleanFileName, cleanMessage } from "./text";
 import {
   loadConversations,
   loadMessages,
@@ -275,11 +276,15 @@ async function renderChats(): Promise<void> {
     const item = document.createElement("li");
     const link = document.createElement("a");
     link.href = `#/chat/${conversation.id}`;
-    const label = session
-      ? conversation.name ||
-        conversation.members.filter((member) => member !== session?.current?.username).join(", ") ||
-        conversation.members.join(", ")
-      : conversation.id;
+    const label = clean(
+      session
+        ? conversation.name ||
+            conversation.members
+              .filter((member) => member !== session?.current?.username)
+              .join(", ") ||
+            conversation.members.join(", ")
+        : conversation.id,
+    );
     link.textContent = label;
     item.append(link);
     const details = document.createElement("a");
@@ -489,22 +494,20 @@ function messageItem(conversationId: string, message: StoredMessage): HTMLLIElem
   if (message.sender === "thrum") item.className = "system";
   const sender = document.createElement("span");
   sender.className = "sender";
-  sender.textContent = message.sender;
+  sender.textContent = clean(message.sender);
   const body = document.createElement("p");
   body.className = "body";
   if (message.deleted) {
     body.textContent = "deleted";
     body.className = "body deleted";
   } else if (message.text !== null) {
-    body.textContent = message.text + (message.edited ? " (edited)" : "");
+    body.textContent = cleanMessage(message.text) + (message.edited ? " (edited)" : "");
   } else if (message.attachment) {
     const link = document.createElement("a");
     link.href = "#";
-    link.textContent = `${message.attachment.name} (${message.attachment.size} bytes)`;
-    link.setAttribute(
-      "aria-label",
-      `download attachment ${message.attachment.name}`,
-    );
+    const name = clean(message.attachment.name);
+    link.textContent = `${name} (${message.attachment.size} bytes)`;
+    link.setAttribute("aria-label", `download attachment ${name}`);
     link.addEventListener("click", (event) => {
       event.preventDefault();
       void (async () => {
@@ -515,7 +518,7 @@ function messageItem(conversationId: string, message: StoredMessage): HTMLLIElem
           const url = URL.createObjectURL(blob);
           const a = document.createElement("a");
           a.href = url;
-          a.download = meta.name;
+          a.download = cleanFileName(meta.name);
           a.click();
           URL.revokeObjectURL(url);
         } catch (caught) {
@@ -528,7 +531,7 @@ function messageItem(conversationId: string, message: StoredMessage): HTMLLIElem
   const meta = document.createElement("span");
   meta.className = "meta";
   const readers = message.readBy ?? [];
-  meta.textContent = readers.length > 0 ? `read by ${readers.join(", ")}` : "";
+  meta.textContent = readers.length > 0 ? clean(`read by ${readers.join(", ")}`) : "";
   item.append(sender, body);
   if (meta.textContent) item.append(meta);
   // Own text messages can be edited or deleted.
@@ -580,10 +583,10 @@ async function labelFor(conversationId: string): Promise<string> {
   const conversations = await loadConversations();
   const conversation = conversations.find((entry) => entry.id === conversationId);
   if (!conversation) return conversationId;
-  return (
+  return clean(
     conversation.name ||
-    conversation.members.filter((m) => m !== session?.current?.username).join(", ") ||
-    conversationId
+      conversation.members.filter((m) => m !== session?.current?.username).join(", ") ||
+      conversationId,
   );
 }
 
@@ -603,12 +606,12 @@ async function renderGroup(conversationId: string): Promise<void> {
   const main = document.createElement("div");
   main.className = "panel";
   const heading = document.createElement("h2");
-  heading.textContent = conversation.name || conversationId;
+  heading.textContent = clean(conversation.name || conversationId);
   const memberList = document.createElement("ul");
   memberList.className = "members";
   for (const member of conversation.members) {
     const item = document.createElement("li");
-    item.textContent = member;
+    item.textContent = clean(member);
     memberList.append(item);
   }
   main.append(heading, memberList);
@@ -697,13 +700,13 @@ async function renderDevices(): Promise<void> {
     for (const device of devices) {
       const item = document.createElement("li");
       const label = document.createElement("span");
-      label.textContent = `${device.label} (${device.active ? "active" : "revoked"})`;
+      label.textContent = clean(`${device.label} (${device.active ? "active" : "revoked"})`);
       item.append(label);
       if (device.active && device.id !== session?.current?.device_id) {
         const revoke = document.createElement("button");
         revoke.type = "button";
         revoke.textContent = "Revoke";
-        revoke.setAttribute("aria-label", `revoke device ${device.label}`);
+        revoke.setAttribute("aria-label", clean(`revoke device ${device.label}`));
         revoke.addEventListener("click", () => {
           void (async () => {
             try {
@@ -731,11 +734,11 @@ async function renderDevices(): Promise<void> {
     for (const entry of pending) {
       const item = document.createElement("li");
       const label = document.createElement("span");
-      label.textContent = entry.identity;
+      label.textContent = clean(entry.identity);
       const trust = document.createElement("button");
       trust.type = "button";
       trust.textContent = "Trust";
-      trust.setAttribute("aria-label", `trust device ${entry.identity}`);
+      trust.setAttribute("aria-label", clean(`trust device ${entry.identity}`));
       trust.addEventListener("click", () => {
         void (async () => {
           try {
@@ -787,7 +790,7 @@ function showNotice(text: string): void {
   const notice = document.createElement("p");
   notice.className = "notice";
   notice.setAttribute("role", "status");
-  notice.textContent = text;
+  notice.textContent = clean(text);
   screen.append(notice);
   setTimeout(() => notice.remove(), 8000);
 }
@@ -820,8 +823,8 @@ function startLive(): void {
     }
   });
   const current = live;
-  session.beforeSend = () => current.idle();
-  session.beforeSync = () => current.caughtUp();
+  session.catchUp = (since) => current.catchUp(since);
+  session.caughtUp = () => current.caughtUp();
   live.start();
 }
 

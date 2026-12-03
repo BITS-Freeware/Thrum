@@ -2,9 +2,12 @@
 
 use std::time::Duration;
 
-use axum::extract::State;
+use std::net::SocketAddr;
+
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::response::Response;
+use axum::extract::{ConnectInfo, State};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use thrum_core::protocol::{ClientFrame, ServerFrame};
 use tokio::sync::mpsc;
@@ -12,7 +15,9 @@ use tokio::sync::mpsc;
 use crate::accounts::now;
 use crate::auth::{self, AuthedDevice};
 use crate::blobs;
+use crate::error::ApiError;
 use crate::frames::{parse_client_frame, render_server_frame};
+use crate::hub::{OUTBOUND_FRAMES, PendingAuth};
 use crate::messages;
 use crate::state::AppState;
 
@@ -22,16 +27,41 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// How long the server waits for the auth frame after connecting.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `GET /v1/ws`: upgrade to a delivery WebSocket.
-pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+/// Largest message, and frame, a client may send. Clients send only auth
+/// and ack frames, which are well under a kilobyte; the library's own
+/// default would read 64 MiB before the server sees who is asking.
+pub const MAX_CLIENT_MESSAGE_BYTES: usize = 16 * 1024;
+
+/// How long one frame may take to reach a client before the server gives
+/// up on the connection. A client that stops reading is closed rather
+/// than holding its frames in memory; it catches up when it reconnects.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `GET /v1/ws`: upgrade to a delivery WebSocket. Sockets waiting to
+/// authenticate are limited per client address and in all; past either
+/// limit the upgrade is refused with `503`.
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let client = super::accounts::client_addr(&state, addr.ip(), &headers);
+    let Some(place) = state.hub.try_pending_auth(client) else {
+        return ApiError::service_unavailable("too_many_connections").into_response();
+    };
+    ws.max_message_size(MAX_CLIENT_MESSAGE_BYTES)
+        .max_frame_size(MAX_CLIENT_MESSAGE_BYTES)
+        .read_buffer_size(MAX_CLIENT_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, place))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState) {
+async fn handle_socket(mut socket: WebSocket, state: AppState, place: PendingAuth) {
     let authed = match authenticate_socket(&mut socket, &state).await {
         Some(authed) => authed,
         None => return, // socket dropped or auth failed; connection closes
     };
+    drop(place);
 
     // Register before catch-up so nothing is missed in between. A message
     // delivered live right in this window can also come from the queue, so
@@ -39,17 +69,13 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     // this connection's channel: when a newer connection of the device
     // replaces it, or the device is ended, the channel closes and so does
     // this socket.
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<ServerFrame>();
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<ServerFrame>(OUTBOUND_FRAMES);
     let connection_id = state.hub.register(&authed.device_id, outbound_tx);
 
     let auth_ok = ServerFrame::AuthOk {
         device_id: authed.device_id.clone(),
     };
-    if socket
-        .send(WsMessage::text(render_server_frame(&auth_ok)))
-        .await
-        .is_err()
-    {
+    if !send(&mut socket, WsMessage::text(render_server_frame(&auth_ok))).await {
         state.hub.remove(&authed.device_id, connection_id);
         return;
     }
@@ -66,11 +92,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
             break;
         };
         for frame in &page {
-            if socket
-                .send(WsMessage::text(render_server_frame(frame)))
-                .await
-                .is_err()
-            {
+            if !send(&mut socket, WsMessage::text(render_server_frame(frame))).await {
                 state.hub.remove(&authed.device_id, connection_id);
                 return;
             }
@@ -84,10 +106,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     // Only a complete catch-up is announced; after a database error the
     // client keeps waiting and gives up on its own.
     if complete
-        && socket
-            .send(WsMessage::text(render_server_frame(&ServerFrame::CaughtUp)))
-            .await
-            .is_err()
+        && !send(
+            &mut socket,
+            WsMessage::text(render_server_frame(&ServerFrame::CaughtUp)),
+        )
+        .await
     {
         state.hub.remove(&authed.device_id, connection_id);
         return;
@@ -101,13 +124,13 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     loop {
         tokio::select! {
             _ = ping.tick() => {
-                if sink.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                if !send(&mut sink, WsMessage::Ping(Vec::new().into())).await {
                     break;
                 }
             }
             outbound = outbound_rx.recv() => match outbound {
                 Some(frame) => {
-                    if sink.send(WsMessage::text(render_server_frame(&frame))).await.is_err() {
+                    if !send(&mut sink, WsMessage::text(render_server_frame(&frame))).await {
                         break;
                     }
                 }
@@ -120,7 +143,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         ClientAction::Continue { reply } => {
                             if let Some(frame) = reply {
                                 let text = render_server_frame(&frame);
-                                if sink.send(WsMessage::text(text)).await.is_err() {
+                                if !send(&mut sink, WsMessage::text(text)).await {
                                     break;
                                 }
                             }
@@ -133,6 +156,18 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         }
     }
     state.hub.remove(&authed.device_id, connection_id);
+}
+
+/// Send one message, giving up after [`SEND_TIMEOUT`]. False when the
+/// connection should close.
+async fn send<S>(sink: &mut S, message: WsMessage) -> bool
+where
+    S: futures_util::Sink<WsMessage> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(SEND_TIMEOUT, sink.send(message)).await,
+        Ok(Ok(()))
+    )
 }
 
 /// Expect the first frame to be a valid auth frame. Any other behavior

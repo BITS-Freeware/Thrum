@@ -1,7 +1,7 @@
 # Status
 
-Thrum 0.2.1 is the current release.
-It is a security release on top of 0.2.0; see `CHANGELOG.md` and the
+Thrum 0.2.2 is the current release.
+It is a security release on top of 0.2.1; see `CHANGELOG.md` and the
 repository's security advisories.
 
 The server, CLI, and web client speak the same protocol. Self-hosting

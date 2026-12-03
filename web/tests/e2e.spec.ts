@@ -231,3 +231,124 @@ test("messages that can never be read are dropped, not replayed", async ({
   ).toEqual([]);
   await context.close();
 });
+
+test("peer text that changes direction is shown escaped", async ({ browser }) => {
+  const erinContext = await browser.newContext();
+  const frankContext = await browser.newContext();
+  const erin = await erinContext.newPage();
+  const frank = await frankContext.newPage();
+  await register(erin, "erin");
+  await register(frank, "frank");
+
+  await erin.getByRole("link", { name: "New chat" }).click();
+  await erin.getByLabel("Members (comma-separated usernames)").fill("frank");
+  await erin.getByRole("button", { name: "Create" }).click();
+  await expect(erin.getByRole("heading", { name: "frank", exact: true })).toBeVisible();
+
+  // A right-to-left override would show "pay ‮etanod" as "pay donate",
+  // and "invoice‮fdp.exe" as "invoiceexe.pdf".
+  await erin.getByLabel("message text").fill("pay ‮etanod");
+  await erin.getByRole("button", { name: "Send" }).click();
+  await erin.setInputFiles('input[type="file"]', {
+    name: "invoice‮fdp.exe",
+    mimeType: "application/octet-stream",
+    buffer: Buffer.from("not really a pdf"),
+  });
+
+  await expect(frank.getByRole("link", { name: "erin", exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
+  await openConversation(frank, "erin");
+  await expect(frank.getByText("pay \\u{202e}etanod")).toBeVisible({ timeout: 20_000 });
+  const link = frank.getByRole("link", { name: /invoice\\u\{202e\}fdp\.exe/ });
+  await expect(link).toBeVisible({ timeout: 20_000 });
+  const html = await frank.locator("main, body").first().innerText();
+  expect(html).not.toContain("‮");
+  const downloadPromise = frank.waitForEvent("download");
+  await link.click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toBe("invoice_fdp.exe");
+
+  await erinContext.close();
+  await frankContext.close();
+});
+
+test("an add whose commit does not get through splits nobody off the group", async ({
+  browser,
+}) => {
+  const contexts = await Promise.all([1, 2, 3].map(() => browser.newContext()));
+  const [gina, hank, iris] = await Promise.all(contexts.map((context) => context.newPage()));
+  await register(gina, "gina");
+  await register(hank, "hank");
+  await register(iris, "iris");
+
+  // Gina's commits carry the epoch they were built in (decision 0018).
+  const commitUrls: string[] = [];
+  gina.on("request", (request) => {
+    if (request.method() === "POST" && request.url().includes("/messages")) {
+      const body = request.postData() ?? "";
+      if (body.includes('"kind":"mls"') || request.url().includes("commit_epoch")) {
+        commitUrls.push(request.url());
+      }
+    }
+  });
+
+  await gina.getByRole("link", { name: "New chat" }).click();
+  await gina.getByLabel("Members (comma-separated usernames)").fill("iris");
+  await gina.getByLabel("Group name (optional)").fill("trio");
+  await gina.getByRole("button", { name: "Create" }).click();
+  await expect(gina.getByRole("heading", { name: "trio", exact: true })).toBeVisible();
+  await expect(iris.getByRole("link", { name: "trio", exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
+  await openConversation(iris, "trio");
+  await gina.getByLabel("message text").fill("before the add");
+  await gina.getByRole("button", { name: "Send" }).click();
+  await expect(iris.getByText("before the add")).toBeVisible({ timeout: 20_000 });
+  expect(commitUrls.some((url) => url.includes("commit_epoch=0"))).toBe(true);
+
+  // Adding hank: every commit Gina sends is lost on the way, and nothing
+  // else may go out in its place: no welcome before the commit is taken.
+  const lost: string[] = [];
+  const welcomes: string[] = [];
+  await gina.route("**/v1/conversations/*/messages*", async (route) => {
+    const body = route.request().postData() ?? "";
+    if (body.includes('"kind":"welcome"')) welcomes.push(route.request().url());
+    if (body.includes('"kind":"mls"')) {
+      lost.push(route.request().url());
+      await route.abort("connectionreset");
+      return;
+    }
+    await route.continue();
+  });
+  await gina.getByRole("link", { name: "Details", exact: true }).click();
+  await gina.getByLabel("Add member by username").fill("hank");
+  await gina.getByRole("button", { name: "Add" }).click();
+  await expect.poll(() => lost.length, { timeout: 20_000 }).toBeGreaterThan(0);
+  await gina.waitForTimeout(1_000);
+  expect(welcomes).toEqual([]);
+
+  // The network recovers. The next sync sends the pending commit again,
+  // then the welcome, and all three end up in one group.
+  await gina.unroute("**/v1/conversations/*/messages*");
+  await gina.getByRole("link", { name: "Back", exact: true }).click();
+  await gina.getByRole("link", { name: "Chats", exact: true }).click();
+  await expect(hank.getByRole("link", { name: "trio", exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
+  await openConversation(gina, "trio");
+  await openConversation(hank, "trio");
+  await gina.getByLabel("message text").fill("after the add");
+  await gina.getByRole("button", { name: "Send" }).click();
+  await expect(hank.getByText("after the add")).toBeVisible({ timeout: 20_000 });
+  await expect(iris.getByText("after the add")).toBeVisible({ timeout: 20_000 });
+
+  // Iris answers; both others read it, so nobody was left in an old epoch.
+  await iris.getByLabel("message text").fill("iris here");
+  await iris.getByRole("button", { name: "Send" }).click();
+  await expect(gina.getByText("iris here")).toBeVisible({ timeout: 20_000 });
+  await expect(hank.getByText("iris here")).toBeVisible({ timeout: 20_000 });
+
+  for (const context of contexts) await context.close();
+});
+

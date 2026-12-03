@@ -45,4 +45,6 @@ Such a device has no way forward:
 - Only `sync` checks. A device that never syncs stays behind, and its
   messages reach only devices that still hold its old epoch. Sending does
   not check, so that it does not cost a request each time.
-- The web client does not check yet.
+- The web client checks in its sync, and also before it sends: a group
+  behind the server's epoch catches up on a fresh connection, and one
+  still behind asks to be welcomed again instead of sending.

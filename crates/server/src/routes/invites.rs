@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::auth;
 use crate::error::ApiError;
 use crate::routes::conversations::{
-    blocked_among, conversation_info, group_too_large, lock_conversation, member_ids, require_admin,
+    blocked_among, conversation_info, group_too_large, lock_conversation, require_admin,
 };
 use crate::state::AppState;
 
@@ -146,13 +146,10 @@ pub async fn redeem(
     .await?
     .ok_or_else(ApiError::not_found)?;
     let (conversation_id, _created_by) = row;
-    let current = member_ids(&state, &conversation_id).await?;
-    if !current.contains(&authed.user_id) {
-        blocked_among(&state, &[authed.user_id], &current).await?;
-    }
 
     // Check, spend a use and insert under the conversation's lock, so
-    // overlapping joins cannot pass the member cap together.
+    // overlapping joins cannot pass the member cap together, bring in two
+    // people who block each other, or slip in beside a removal.
     let mut tx = state.db.begin().await?;
     if !lock_conversation(&mut tx, &conversation_id).await? {
         return Err(ApiError::not_found());
@@ -163,6 +160,7 @@ pub async fn redeem(
             .fetch_all(&mut *tx)
             .await?;
     if !current.contains(&authed.user_id) {
+        blocked_among(&mut tx, &[authed.user_id], &current).await?;
         let removed = sqlx::query_as::<_, (i64,)>(
             "SELECT 1 FROM conversation_removals WHERE conversation_id = $1 AND user_id = $2",
         )

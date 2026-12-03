@@ -6,6 +6,56 @@ All notable changes to Thrum are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-03
+
+This release fixes the issues described in the repository's
+[security advisories](https://github.com/BITS-Freeware/Thrum/security/advisories)
+for 0.2.1 and earlier. Upgrade the server and every web client.
+
+### Security
+
+- Removing a member is one transaction under the conversation's lock: the
+  member row, their rejoin requests and the removal record change
+  together. A removed user redeeming an invite during the removal, or
+  after one that failed part way, no longer gets back in. Removing someone
+  already removed answers `204` again, so a retry succeeds.
+- Adds and invite redemptions check blocks under the conversation's lock,
+  against the members read under it, so two people who block each other
+  can no longer join one group through overlapping requests.
+- The web client no longer merges its own membership commits before the
+  server takes them. It stages each commit, sends it with
+  `?commit_epoch=`, merges it once the server took it (or drops it when
+  another commit took the epoch) and sends the welcome only after that
+  (decision 0018). A commit whose send keeps failing stays pending and is
+  sent again by the next sync. Before it encrypts, the web client reads
+  the server's epoch and, when its group is behind, catches up on a fresh
+  connection, so a message is not encrypted to an epoch a removal already
+  ended. A device that refuses a commit or welcome, or whose group stays
+  behind, asks to be welcomed again and drops the group, and its sync
+  replaces the leaves of devices that asked (decisions 0020 and 0021).
+  Waiting for the queue now fails instead of going ahead after five
+  seconds. The wasm package exports the staged-commit functions in place
+  of `add_members` and `remove_member`, and `process_welcome` takes the
+  server's epoch and reports a refusal.
+- The web client shows characters that change text direction (such as
+  U+202E), and control characters, as visible escapes in every name,
+  message, attachment name and identity it shows, as the CLI does, and
+  saves attachments under a name with them replaced by `_`. The server
+  refuses them in group names (`400 invalid_name`). The web client
+  ignores an attachment whose blob id is not 32 hex characters, as the
+  CLI does. `thrum_core::text::is_direction_control` holds the shared
+  list.
+- The server caps what a WebSocket client may send at 16 KiB per message
+  and frame, so a socket can no longer make the server read 64 MiB before
+  it authenticates. Sockets waiting to authenticate are limited to 32 per
+  client address (an IPv6 /64) and 1024 in all; past either, the upgrade
+  gets `503 too_many_connections`.
+- Each live connection holds at most 256 outbound frames. A client that
+  stops reading is disconnected when they fill, or when one frame takes
+  more than 30 seconds to send, instead of the server keeping a copy of
+  everything pushed to it. Its messages stay queued for its next
+  connection.
+
 ### Added
 
 - A device that refuses a commit or welcome it processed late asks to be
@@ -399,7 +449,8 @@ protection from the server operator, no at-rest encryption of client state,
 TLS termination is an operational requirement rather than code-enforced,
 and other items listed there.
 
-[Unreleased]: https://github.com/BITS-Freeware/Thrum/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/BITS-Freeware/Thrum/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/BITS-Freeware/Thrum/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/BITS-Freeware/Thrum/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/BITS-Freeware/Thrum/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/BITS-Freeware/Thrum/releases/tag/v0.1.0

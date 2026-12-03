@@ -190,3 +190,53 @@ async fn empty_and_oversized_messages_are_rejected() {
     let response = send_message(&app, token, &conversation_id, &at_limit).await;
     assert_eq!(response.status(), 201);
 }
+
+/// Group names refuse characters that change text direction, as they
+/// refuse control characters: a right-to-left override would make the
+/// name, and the text after it, read as something else.
+#[tokio::test]
+async fn group_names_refuse_direction_controls() {
+    let app = TestApp::spawn().await;
+    let alice = user(&app, "alice").await;
+    user(&app, "bob").await;
+    let token = alice["token"].as_str().expect("token");
+    for name in [
+        "pay\u{202e}lanigiro",
+        "a\u{2067}b",
+        "x\u{200f}",
+        "tab\there",
+    ] {
+        let response = app
+            .client
+            .post(app.url("/v1/conversations"))
+            .bearer_auth(token)
+            .json(&json!({ "members": ["bob"], "name": name }))
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(response.status(), 400, "{name:?}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"], "invalid_name");
+    }
+    let response = app
+        .client
+        .post(app.url("/v1/conversations"))
+        .bearer_auth(token)
+        .json(&json!({ "members": ["bob"], "name": "שלום crew" }))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), 201);
+    let id = response.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let response = app
+        .patch(
+            &format!("/v1/conversations/{id}/name"),
+            Some(token),
+            &json!({ "name": "crew\u{202e}" }),
+        )
+        .await;
+    assert_eq!(response.status(), 400);
+}

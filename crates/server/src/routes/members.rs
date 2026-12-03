@@ -14,7 +14,7 @@ use thrum_core::UserName;
 use crate::auth;
 use crate::error::ApiError;
 use crate::routes::conversations::{
-    blocked_among, conversation_info, group_too_large, lock_conversation, member_ids, require_admin,
+    blocked_among, conversation_info, group_too_large, lock_conversation, require_admin,
 };
 use crate::state::AppState;
 
@@ -51,16 +51,9 @@ pub async fn add_members(
             added.push(id);
         }
     }
-    let current_ids = member_ids(&state, &conversation_id).await?;
-    let newcomers: Vec<i64> = added
-        .iter()
-        .copied()
-        .filter(|id| !current_ids.contains(id))
-        .collect();
-    blocked_among(&state, &newcomers, &current_ids).await?;
-
-    // Count and insert under the conversation's lock, so overlapping adds
-    // and redemptions cannot pass the cap together.
+    // Check blocks, count and insert under the conversation's lock, so
+    // overlapping adds and redemptions cannot pass the cap together or
+    // bring in two people who block each other.
     let mut tx = state.db.begin().await?;
     if !lock_conversation(&mut tx, &conversation_id).await? {
         return Err(ApiError::not_found());
@@ -70,8 +63,13 @@ pub async fn add_members(
             .bind(&conversation_id)
             .fetch_all(&mut *tx)
             .await?;
-    let extra = added.iter().filter(|id| !current.contains(id)).count();
-    if group_too_large(state.cfg.max_group_members, current.len() + extra) {
+    let newcomers: Vec<i64> = added
+        .iter()
+        .copied()
+        .filter(|id| !current.contains(id))
+        .collect();
+    blocked_among(&mut tx, &newcomers, &current).await?;
+    if group_too_large(state.cfg.max_group_members, current.len() + newcomers.len()) {
         return Err(ApiError::bad_request("group_too_large"));
     }
     for user_id in added {
@@ -97,7 +95,8 @@ pub async fn add_members(
 
 /// `DELETE /v1/conversations/{conversation_id}/members/{username}`: remove a
 /// member. Admin only; the admin cannot remove themselves, so a group never
-/// loses its admin through its own commands.
+/// loses its admin through its own commands. Removing someone the admin
+/// already removed answers `204` again.
 pub async fn remove_member(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -118,16 +117,37 @@ pub async fn remove_member(
         return Err(ApiError::bad_request("admin_cannot_leave"));
     }
 
+    // One transaction under the conversation's lock: the member row, their
+    // rejoin requests and the removal record change together, so a crash
+    // cannot leave the member gone without the record, and an invite
+    // redeemed at the same time is checked either before the removal or
+    // against its record.
+    let mut tx = state.db.begin().await?;
+    if !lock_conversation(&mut tx, &conversation_id).await? {
+        return Err(ApiError::not_found());
+    }
     let removed =
         sqlx::query("DELETE FROM conversation_members WHERE conversation_id = $1 AND user_id = $2")
             .bind(&conversation_id)
             .bind(user_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?
             .rows_affected();
-
     if removed == 0 {
-        return Err(ApiError::not_found());
+        // Removing someone already removed succeeds again, so a client can
+        // retry a removal whose answer it never saw.
+        let recorded = sqlx::query_as::<_, (i64,)>(
+            "SELECT 1 FROM conversation_removals WHERE conversation_id = $1 AND user_id = $2",
+        )
+        .bind(&conversation_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        return if recorded.is_some() {
+            Ok(StatusCode::NO_CONTENT)
+        } else {
+            Err(ApiError::not_found())
+        };
     }
     sqlx::query(
         "DELETE FROM rejoin_requests WHERE conversation_id = $1
@@ -135,7 +155,7 @@ pub async fn remove_member(
     )
     .bind(&conversation_id)
     .bind(user_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     // Remember the removal, so an invite cannot undo it; only the admin
     // adding them again does.
@@ -146,7 +166,8 @@ pub async fn remove_member(
     .bind(&conversation_id)
     .bind(user_id)
     .bind(crate::accounts::now())
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

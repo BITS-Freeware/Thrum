@@ -150,34 +150,101 @@ impl DeviceState {
         self.inner.create_group(conversation_id).map_err(js_error)
     }
 
-    /// Add members from serialized key packages. Returns
-    /// `{ commit: Uint8Array, welcome: Uint8Array | null }`.
-    pub fn add_members(
+    /// Stage an add commit from serialized key packages; the group stays in
+    /// its epoch until [`DeviceState::confirm_commit`] once the server took
+    /// the commit (decision 0018). Returns a pending commit, as
+    /// [`DeviceState::pending_commit`] does.
+    pub fn stage_add_members(
         &self,
         conversation_id: &str,
         key_packages: Vec<Uint8Array>,
     ) -> Result<JsValue, JsValue> {
         let packages: Vec<Vec<u8>> = key_packages.iter().map(|p| bytes(p.clone())).collect();
-        let (commit, welcome) = self
+        let pending = self
             .inner
-            .add_members(conversation_id, &packages)
+            .stage_add_members(conversation_id, &packages)
             .map_err(js_error)?;
-        let welcome_js = match welcome {
-            Some(welcome) => array(&welcome).into(),
-            None => JsValue::NULL,
-        };
-        object(&[("commit", array(&commit).into()), ("welcome", welcome_js)])
+        pending_object(&pending)
     }
 
-    /// Remove a member by identity; returns the serialized commit.
-    pub fn remove_member(
+    /// Stage a commit that removes the leaf with `identity`.
+    pub fn stage_remove_member(
         &self,
         conversation_id: &str,
         identity: &str,
-    ) -> Result<Uint8Array, JsValue> {
+    ) -> Result<JsValue, JsValue> {
+        let pending = self
+            .inner
+            .stage_remove_member(conversation_id, identity)
+            .map_err(js_error)?;
+        pending_object(&pending)
+    }
+
+    /// Stage one commit that replaces the leaves of devices that asked to
+    /// be welcomed again with fresh ones (decision 0020). `identities` and
+    /// `key_packages` pair up in order.
+    pub fn stage_replace_members(
+        &self,
+        conversation_id: &str,
+        identities: Vec<String>,
+        key_packages: Vec<Uint8Array>,
+    ) -> Result<JsValue, JsValue> {
+        let packages: Vec<Vec<u8>> = key_packages.iter().map(|p| bytes(p.clone())).collect();
+        let pending = self
+            .inner
+            .stage_replace_members(conversation_id, &identities, &packages)
+            .map_err(js_error)?;
+        pending_object(&pending)
+    }
+
+    /// The commit this device staged and has neither confirmed nor
+    /// discarded: `{ epoch, commit, rejoined }`, or `null`.
+    pub fn pending_commit(&self, conversation_id: &str) -> Result<JsValue, JsValue> {
+        match self
+            .inner
+            .pending_commit(conversation_id)
+            .map_err(js_error)?
+        {
+            Some(pending) => pending_object(&pending),
+            None => Ok(JsValue::NULL),
+        }
+    }
+
+    /// The server took the pending commit: merge it. Its welcome, if any,
+    /// waits in [`DeviceState::unsent_welcome`].
+    pub fn confirm_commit(&self, conversation_id: &str) -> Result<(), JsValue> {
+        self.inner.confirm_commit(conversation_id).map_err(js_error)
+    }
+
+    /// Another commit took the epoch: drop the pending commit.
+    pub fn discard_commit(&self, conversation_id: &str) -> Result<(), JsValue> {
+        self.inner.discard_commit(conversation_id).map_err(js_error)
+    }
+
+    /// The welcome of a confirmed commit that has not been sent, or `null`.
+    pub fn unsent_welcome(&self, conversation_id: &str) -> JsValue {
+        match self.inner.unsent_welcome(conversation_id) {
+            Some(welcome) => array(&welcome).into(),
+            None => JsValue::NULL,
+        }
+    }
+
+    /// The welcome from [`DeviceState::unsent_welcome`] reached the server.
+    pub fn welcome_sent(&self, conversation_id: &str) {
+        self.inner.welcome_sent(conversation_id);
+    }
+
+    /// Drop this device's copy of the group, after asking to be welcomed
+    /// again (decisions 0020 and 0021).
+    pub fn forget_group(&self, conversation_id: &str) -> Result<(), JsValue> {
+        self.inner.forget_group(conversation_id).map_err(js_error)
+    }
+
+    /// The group's current MLS epoch.
+    pub fn group_epoch(&self, conversation_id: &str) -> Result<f64, JsValue> {
         self.inner
-            .remove_member(conversation_id, identity)
-            .map(|bytes| array(&bytes))
+            .group_epoch(conversation_id)
+            .map(|epoch| epoch as f64)
             .map_err(js_error)
     }
 
@@ -228,17 +295,33 @@ impl DeviceState {
 
     /// Process a serialized welcome that arrived in `conversation_id`: join
     /// the group if the welcome is for that conversation and every other
-    /// member is on the server's roster with its bound key. Returns the
-    /// conversation id; throws otherwise, leaving the device unchanged.
+    /// member is on the server's roster with its bound key. `server_epoch`
+    /// is the epoch the server knows for the conversation, given when this
+    /// device already holds a group for it: a group behind it is dropped
+    /// for the welcome (decision 0018). Returns `{ kind: "joined" }`, or
+    /// `{ kind: "refused", reason }` when the welcome brings a device the
+    /// server no longer lists, so the caller asks to be welcomed again
+    /// (decision 0020). Throws otherwise. Anything but a join leaves the
+    /// device unchanged.
     pub fn process_welcome(
         &self,
         conversation_id: &str,
         welcome: Uint8Array,
         roster_json: &str,
-    ) -> Result<String, JsValue> {
-        self.inner
-            .process_welcome(conversation_id, &bytes(welcome), &roster(roster_json)?)
-            .map_err(js_error)
+        server_epoch: Option<f64>,
+    ) -> Result<JsValue, JsValue> {
+        match self.inner.process_welcome_at(
+            conversation_id,
+            &bytes(welcome),
+            &roster(roster_json)?,
+            server_epoch.map(|epoch| epoch as u64),
+        ) {
+            Ok(_) => object(&[("kind", "joined".into())]),
+            Err(core::mls::MlsError::Refused(reason)) => {
+                object(&[("kind", "refused".into()), ("reason", reason.into())])
+            }
+            Err(error) => Err(js_error(error)),
+        }
     }
 
     /// The current group leaves as `[{ identity, signatureKey }]`, the key
@@ -272,7 +355,20 @@ impl DeviceState {
     }
 }
 
-/// Output of `add_members` is built inline; no struct needed.
+/// A pending commit as `{ epoch, commit, rejoined }`. Its welcome stays
+/// inside the device until the commit is confirmed.
+fn pending_object(pending: &core::mls::PendingCommit) -> Result<JsValue, JsValue> {
+    let rejoined = js_sys::Array::new();
+    for device_id in &pending.rejoined {
+        rejoined.push(&device_id.into());
+    }
+    object(&[
+        ("epoch", (pending.epoch as f64).into()),
+        ("commit", array(&pending.commit).into()),
+        ("rejoined", rejoined.into()),
+    ])
+}
+
 /// Identities in the group whose account is no longer a server member.
 /// Returns a JS array of identity strings. The caller's own identity is omitted.
 #[wasm_bindgen]
@@ -283,6 +379,29 @@ pub fn departed_members(
 ) -> js_sys::Array {
     let array = js_sys::Array::new();
     for identity in core::roster::departed_members(self_identity, &group_members, &server_members) {
+        array.push(&identity.into());
+    }
+    array
+}
+
+/// Identities of devices of `username` that asked to be welcomed again and
+/// whose leaf is in the group: the leaves to replace (decision 0020).
+#[wasm_bindgen]
+pub fn plan_rejoins(
+    self_identity: &str,
+    group_members: Vec<String>,
+    username: &str,
+    active_device_ids: Vec<String>,
+    rejoin_device_ids: Vec<String>,
+) -> js_sys::Array {
+    let array = js_sys::Array::new();
+    for identity in core::roster::plan_rejoins(
+        self_identity,
+        &group_members,
+        username,
+        &active_device_ids,
+        &rejoin_device_ids,
+    ) {
         array.push(&identity.into());
     }
     array

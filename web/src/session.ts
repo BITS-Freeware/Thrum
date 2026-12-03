@@ -18,12 +18,14 @@ import {
   encryptFile,
   newFileKey,
   new_device,
+  plan_rejoins,
   plan_roster,
   type DeviceState,
 } from "./wasm/thrum_wasm.js";
+import { isBlobId } from "./text";
 import { initWasm } from "./wasmModule";
 
-import { Api, type Session } from "./api";
+import { Api, ApiError, type ConversationInfo, type Session } from "./api";
 import {
   getMessage,
   loadConversations,
@@ -36,6 +38,13 @@ import {
   type StoredAttachment,
   type StoredMessage,
 } from "./db";
+
+/** A commit staged by the wasm core, waiting for the server. */
+interface Staged {
+  epoch: number;
+  commit: Uint8Array;
+  rejoined: string[];
+}
 
 /** Bytes of randomness in a blob id: 16 bytes, hex encoded. */
 function newBlobId(): string {
@@ -64,18 +73,22 @@ export class CryptoSession {
   private device: DeviceState | null = null;
   private session: Session | null = null;
   /**
-   * Waits until incoming frames already received are applied; set by the
-   * live connection. Sending first could encrypt in an epoch a removal
-   * commit has already ended, which the removed device can still read.
+   * Resolves once a live connection opened at or after `since` (a
+   * `Date.now()` value) has applied everything the server had queued for
+   * this device when it connected, reconnecting if the current connection
+   * is older; throws when that cannot be done. Set by the live
+   * connection. This is the CLI's `catch_up`: planning a change, or
+   * encrypting, before a commit the server already took is applied would
+   * split the group or encrypt to a removed member.
    */
-  beforeSend: (() => Promise<void>) | null = null;
+  catchUp: ((since: number) => Promise<void>) | null = null;
   /**
-   * Waits until the live connection has applied everything the server had
-   * queued for this device; set by the live connection. Planning roster
-   * changes before a queued commit is applied would commit a second change
-   * in an old epoch and split the group.
+   * Resolves once the current live connection has applied what the server
+   * had queued when it connected; throws when that cannot be done. Cheaper
+   * than `catchUp`, which may reconnect: callers use `catchUp` only when the
+   * server's epochs show a commit this device has not applied.
    */
-  beforeSync: (() => Promise<void>) | null = null;
+  caughtUp: (() => Promise<void>) | null = null;
   /** Server roster JSON per conversation, for checking commits and welcomes. */
   private rosters = new Map<string, string>();
   private keyPackageTarget = 2;
@@ -215,14 +228,19 @@ export class CryptoSession {
    *
    * Usernames in `admit` have their current devices added without a prior
    * approval: the user just named them. Any other new device is kept pending
-   * until `trustDevice`. Revoked devices and departed accounts are removed.
+   * until `trustDevice`. Revoked devices and departed accounts are removed,
+   * and devices in `rejoins` that asked to be welcomed again get fresh
+   * leaves. Every commit is staged and merged only once the server takes
+   * it (decision 0018); the caller catches up first.
    */
   async syncGroup(
     conversationId: string,
     members: string[],
     admit: ReadonlySet<string> = new Set(),
+    rejoins: string[] = [],
   ): Promise<void> {
     if (!this.device || !this.session) throw new Error("not logged in");
+    await this.settlePending(conversationId);
     const roster = [...(this.device.group_members(conversationId) as unknown as string[])];
     const trusted = await loadTrusted();
     const known = await loadKnown(conversationId);
@@ -233,6 +251,7 @@ export class CryptoSession {
     const removals = [
       ...(departed_members(this.identity, roster, members) as unknown as string[]),
     ];
+    const toReplace: string[] = [];
     const accounts: Record<string, Record<string, string | null>> = {};
     for (const member of members) {
       accounts[member] = await this.api.activeDevicesWithKeys(member);
@@ -289,6 +308,9 @@ export class CryptoSession {
           added.push(action.identity);
         }
       }
+      toReplace.push(
+        ...(plan_rejoins(this.identity, roster, member, active, rejoins) as unknown as string[]),
+      );
       const inGroup = roster.some((identity) => identity.toLowerCase().startsWith(`${member.toLowerCase()}#`));
       if (active.length > 0 || inGroup) known.add(member);
     }
@@ -297,29 +319,232 @@ export class CryptoSession {
     await savePending(conversationId, pending);
     for (const identity of removals) {
       try {
-        const commit = this.device.remove_member(conversationId, identity);
-        await this.persist();
-        await this.api.sendMessage(conversationId, encodeEnvelope("mls", commit));
-        await this.noteRoster(conversationId, `${identity} left this conversation`);
-      } catch {
-        // Another member may already have removed this device.
+        if (await this.removeIdentity(conversationId, identity)) {
+          await this.noteRoster(conversationId, `${identity} left this conversation`);
+        }
+      } catch (error) {
+        // Another member may have removed it in the same moment; the next
+        // sync tries again if the leaf is still there.
+        console.warn("could not remove", identity, error);
       }
     }
+    await this.replaceRejoining(conversationId, toReplace, changedKeys, serverRoster);
     if (packages.length === 0) return;
-    const result = this.device.add_members(conversationId, packages) as unknown as {
-      commit: Uint8Array;
-      welcome: Uint8Array | null;
-    };
-    await this.persist();
-    await this.pinGroupKeys(conversationId);
-    if (result.welcome) {
-      await this.api.sendMessage(conversationId, encodeEnvelope("welcome", result.welcome));
-    }
-    await this.api.sendMessage(conversationId, encodeEnvelope("mls", result.commit));
-    for (const identity of added) {
-      await this.noteRoster(conversationId, `${identity} joined this conversation`);
+    // The welcome goes out only once the server took the commit, so nobody
+    // joins a group state that lost to another commit (decision 0018). If
+    // it lost, the next sync adds these devices again.
+    const staged = this.device.stage_add_members(conversationId, packages) as unknown as Staged;
+    if (await this.sendStaged(conversationId, staged)) {
+      for (const identity of added) {
+        await this.noteRoster(conversationId, `${identity} joined this conversation`);
+      }
+    } else {
+      console.warn("another change to the group came first; the next sync adds", added);
     }
   }
+
+  /**
+   * Remove one device identity: stage the commit and send it. If another
+   * commit took the epoch first, catch up and try once more (the leaf may
+   * be gone by then). True when this device's commit removed it.
+   */
+  private async removeIdentity(conversationId: string, identity: string): Promise<boolean> {
+    if (!this.device) throw new Error("not logged in");
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt > 0) {
+        await this.catchUp?.(Date.now());
+        const leaves = this.device.group_members(conversationId) as unknown as string[];
+        if (!leaves.includes(identity)) return false;
+      }
+      const staged = this.device.stage_remove_member(conversationId, identity) as unknown as Staged;
+      if (await this.sendStaged(conversationId, staged)) return true;
+    }
+    throw new Error(`another change to the group came first; sync again to remove ${identity}`);
+  }
+
+  /**
+   * Replace the leaves of devices that asked to be welcomed again with
+   * fresh ones, in one commit (decision 0020). A device whose key changed
+   * since it was pinned, or whose package does not check out, is left for
+   * the next sync, as is everything when another commit came first.
+   */
+  private async replaceRejoining(
+    conversationId: string,
+    toReplace: string[],
+    changedKeys: Set<string>,
+    serverRoster: string,
+  ): Promise<void> {
+    if (!this.device) throw new Error("not logged in");
+    const identities: string[] = [];
+    const packages: Uint8Array[] = [];
+    for (const identity of toReplace) {
+      if (changedKeys.has(identity)) continue;
+      const deviceId = identity.slice(identity.indexOf("#") + 1);
+      const packageBytes = await this.api.fetchKeyPackage(deviceId);
+      if (!packageBytes) continue;
+      try {
+        this.device.check_key_package(packageBytes, identity, serverRoster);
+      } catch (error) {
+        console.warn("not welcoming", identity, "again", error);
+        continue;
+      }
+      identities.push(identity);
+      packages.push(packageBytes);
+    }
+    if (identities.length === 0) return;
+    const staged = this.device.stage_replace_members(
+      conversationId,
+      identities,
+      packages,
+    ) as unknown as Staged;
+    if (await this.sendStaged(conversationId, staged)) {
+      for (const identity of identities) {
+        await this.noteRoster(conversationId, `${identity} was welcomed again`);
+      }
+    }
+  }
+
+  /**
+   * Send a staged commit with its epoch and settle it: merged when the
+   * server takes it (or took it before, for a resend), dropped when another
+   * commit took its epoch first (decision 0018). True when taken. A
+   * request that keeps failing leaves it pending: the server hands a
+   * commit it took back to this device, which then merges it, and the
+   * next change resends it. Any other refusal drops it and throws.
+   */
+  private async sendStaged(conversationId: string, staged: Staged): Promise<boolean> {
+    if (!this.device) throw new Error("not logged in");
+    await this.persist();
+    const payload = encodeEnvelope("mls", staged.commit);
+    let lastError: unknown = new Error("the commit was not sent");
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      let id: string | null;
+      try {
+        id = await this.api.sendCommit(conversationId, payload, staged.epoch, staged.rejoined);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 0) {
+          lastError = error;
+          continue;
+        }
+        // The server answered and refused it for good: nobody else has it.
+        this.dropPending(conversationId);
+        await this.persist();
+        throw error;
+      }
+      if (id === null) {
+        this.dropPending(conversationId);
+        await this.persist();
+        return false;
+      }
+      // The live connection may have merged it already, when the server
+      // handed it back before this reply arrived.
+      if (this.device.pending_commit(conversationId) !== null) {
+        this.device.confirm_commit(conversationId);
+      }
+      await this.persist();
+      await this.pinGroupKeys(conversationId);
+      await this.sendUnsentWelcome(conversationId);
+      return true;
+    }
+    throw lastError;
+  }
+
+  /** Drop a pending commit, if the group still holds one. */
+  private dropPending(conversationId: string): void {
+    if (this.device?.pending_commit(conversationId) !== null) {
+      this.device?.discard_commit(conversationId);
+    }
+  }
+
+  /**
+   * Settle what an earlier change left behind: resend a commit still
+   * pending, and send the welcome of a commit the server took.
+   */
+  private async settlePending(conversationId: string): Promise<void> {
+    if (!this.device) throw new Error("not logged in");
+    const pending = this.device.pending_commit(conversationId) as unknown as Staged | null;
+    if (pending) await this.sendStaged(conversationId, pending);
+    await this.sendUnsentWelcome(conversationId);
+  }
+
+  /** Send the welcome of a confirmed commit, if one is waiting. */
+  private async sendUnsentWelcome(conversationId: string): Promise<void> {
+    if (!this.device) throw new Error("not logged in");
+    const welcome = this.device.unsent_welcome(conversationId) as unknown as Uint8Array | null;
+    if (!welcome) return;
+    await this.api.sendMessage(conversationId, encodeEnvelope("welcome", welcome));
+    this.device.welcome_sent(conversationId);
+    await this.persist();
+  }
+
+  /**
+   * Ask to be welcomed into a conversation again and drop this device's
+   * copy of the group, which can no longer follow the others (decisions
+   * 0020 and 0021). A failed request throws and changes nothing, so the
+   * caller tries again; a conversation this account left asks nothing.
+   */
+  private async askToRejoin(conversationId: string, why: string): Promise<void> {
+    if (!this.device) throw new Error("not logged in");
+    try {
+      await this.api.requestRejoin(conversationId);
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 404)) throw error;
+    }
+    this.device.forget_group(conversationId);
+    await this.persist();
+    await this.noteRoster(
+      conversationId,
+      `this device ${why}; it asked to be welcomed again`,
+    );
+    this.notify();
+  }
+
+  /** The group epoch the server knows for a conversation, or null. */
+  private async serverEpoch(conversationId: string): Promise<number | null> {
+    const conversations = await this.api.listConversations();
+    return conversations.find((entry) => entry.id === conversationId)?.epoch ?? null;
+  }
+
+  /**
+   * Apply every commit the server took for a conversation before this
+   * call. Reads the server's epoch first; only when this device's group is
+   * behind it does it catch up on a fresh connection, so the common case
+   * costs one request. True when the group is still behind afterwards: it
+   * missed a commit that is not coming (decision 0021).
+   */
+  private async applyTakenCommits(conversationId: string): Promise<boolean> {
+    if (!this.device) throw new Error("not logged in");
+    const since = Date.now();
+    const known = await this.serverEpoch(conversationId);
+    const behind = () =>
+      known !== null &&
+      this.device!.has_group(conversationId) &&
+      this.device!.group_epoch(conversationId) < known;
+    if (!behind()) return false;
+    await this.catchUp?.(since);
+    return behind();
+  }
+
+  /**
+   * Make sure this device's group has applied every commit the server took
+   * before encrypting to it. A removal the server took but this device has
+   * not applied would leave the removed device able to read what it sends.
+   * A group still behind after a fresh catch-up missed a commit that is
+   * not coming, so the device asks to be welcomed again and does not send.
+   */
+  private async ensureCurrent(conversationId: string): Promise<void> {
+    if (!this.device) throw new Error("not logged in");
+    const stillBehind = await this.applyTakenCommits(conversationId);
+    if (!this.device.has_group(conversationId)) {
+      throw new Error("this device has left this conversation's group; it was not sent");
+    }
+    if (!stillBehind) return;
+    await this.askToRejoin(conversationId, "missed a change to the group");
+    throw new Error(
+      "this device missed a change to the group and asked to be welcomed again; it was not sent",
+    );
+  }
+
 
   /** Device identities waiting for approval, across conversations. */
   async pendingDevices(): Promise<{ conversationId: string; identity: string }[]> {
@@ -349,21 +574,53 @@ export class CryptoSession {
     await this.sync();
   }
 
-  /** Refresh the conversation list from the server and sync every group. */
+  /**
+   * Refresh the conversation list from the server and sync every group.
+   *
+   * Everything queued for this device is applied first: planning against
+   * a roster that misses a commit already waiting would commit a second
+   * change in an old epoch and split the group. A group still behind the
+   * epoch the server knew before that catch-up has missed a commit that
+   * will never come, so the device asks to be welcomed again (decision
+   * 0021).
+   */
   async sync(): Promise<void> {
     if (!this.device) throw new Error("not logged in");
-    await this.beforeSync?.();
+    const since = Date.now();
+    const epochs = new Map(
+      (await this.api.listConversations()).map((entry) => [entry.id, entry.epoch ?? null]),
+    );
+    await this.caughtUp?.();
+    const behind = () =>
+      [...epochs].some(
+        ([id, known]) =>
+          known !== null &&
+          this.device!.has_group(id) &&
+          this.device!.group_epoch(id) < known,
+      );
+    // Only a group behind the server needs a fresh catch-up; one still
+    // behind after it asks to be welcomed again below.
+    if (behind()) await this.catchUp?.(since);
     await this.topUpKeyPackages();
-    const conversations = await this.api.listConversations();
+    const conversations: ConversationInfo[] = await this.api.listConversations();
     for (const conversation of conversations) {
       await saveConversation({
         id: conversation.id,
         members: conversation.members,
         name: conversation.name ?? null,
       });
-      if (this.device.has_group(conversation.id)) {
-        await this.syncGroup(conversation.id, conversation.members, new Set());
+      if (!this.device.has_group(conversation.id)) continue;
+      const known = epochs.get(conversation.id) ?? null;
+      if (known !== null && this.device.group_epoch(conversation.id) < known) {
+        await this.askToRejoin(conversation.id, "missed a change to the group");
+        continue;
       }
+      await this.syncGroup(
+        conversation.id,
+        conversation.members,
+        new Set(),
+        conversation.rejoin ?? [],
+      );
     }
   }
 
@@ -384,7 +641,7 @@ export class CryptoSession {
     if (!this.device.has_group(conversationId)) {
       throw new Error("this device has not joined this conversation's group yet");
     }
-    await this.beforeSend?.();
+    await this.ensureCurrent(conversationId);
     const appBytes = encodeAppMessage(app);
     const wire = this.device.encrypt(conversationId, appBytes);
     await this.persist();
@@ -416,7 +673,7 @@ export class CryptoSession {
         attachment: null,
         readBy: [],
       });
-    } else if (type === "attachment") {
+    } else if (type === "attachment" && isBlobId(String(app["blob_id"] ?? ""))) {
       await saveMessage({
         conversationId,
         messageId,
@@ -499,6 +756,7 @@ export class CryptoSession {
     }
     if (!found || !found.attachment) throw new Error(`no attachment for message ${messageId}`);
     const meta = found.attachment;
+    if (!isBlobId(meta.blobId)) throw new Error("the attachment has an invalid id");
     const ciphertext = await this.api.fetchBlob(meta.blobId);
     if (!ciphertext) throw new Error("the attachment has expired on the server");
     const plaintext = decryptFile(meta.keyB64, meta.nonceB64, meta.blobId, ciphertext);
@@ -512,18 +770,36 @@ export class CryptoSession {
   /** Add members (admin); returns the new member list. */
   async addMembers(conversationId: string, members: string[]): Promise<string[]> {
     const all = await this.api.addMembers(conversationId, members);
-    await this.refreshConversation(conversationId);
-    await this.beforeSync?.();
-    await this.syncGroup(conversationId, all, new Set(members));
+    await this.caughtUp?.();
+    await this.applyTakenCommits(conversationId);
+    const rejoin = await this.refreshConversation(conversationId);
+    await this.syncGroup(conversationId, all, new Set(members), rejoin);
     return all;
   }
 
   /** Remove a member (admin). */
+  /**
+   * Remove a member (admin): the server removal first, then one removal
+   * commit per device. Other devices accept a removal only once the server
+   * no longer lists the device. If a commit is lost, the next sync by any
+   * member removes the leaves the server no longer lists.
+   */
   async removeMember(conversationId: string, username: string): Promise<void> {
+    if (!this.device) throw new Error("not logged in");
     await this.api.removeMember(conversationId, username);
+    await this.caughtUp?.();
+    await this.applyTakenCommits(conversationId);
     await this.refreshConversation(conversationId);
-    await this.beforeSync?.();
-    await this.syncGroup(conversationId, await this.memberList(conversationId), new Set());
+    await this.settlePending(conversationId);
+    const prefix = `${username.toLowerCase()}#`;
+    const targets = (this.device.group_members(conversationId) as unknown as string[]).filter(
+      (identity) => identity.toLowerCase().startsWith(prefix),
+    );
+    for (const identity of targets) {
+      if (await this.removeIdentity(conversationId, identity)) {
+        await this.noteRoster(conversationId, `${identity} left this conversation`);
+      }
+    }
   }
 
   /** Rename a conversation (admin). */
@@ -551,13 +827,9 @@ export class CryptoSession {
     await this.api.unblock(username);
   }
 
-  private async memberList(conversationId: string): Promise<string[]> {
-    const conversations = await loadConversations();
-    const conversation = conversations.find((entry) => entry.id === conversationId);
-    return conversation?.members ?? [];
-  }
-
-  private async refreshConversation(conversationId: string): Promise<void> {
+  /** Store the server's view of one conversation; returns its open
+   * rejoin requests. */
+  private async refreshConversation(conversationId: string): Promise<string[]> {
     const conversations = await this.api.listConversations();
     const conversation = conversations.find((entry) => entry.id === conversationId);
     if (conversation) {
@@ -567,6 +839,7 @@ export class CryptoSession {
         name: conversation.name ?? null,
       });
     }
+    return conversation?.rejoin ?? [];
   }
 
   /**
@@ -706,18 +979,41 @@ export class CryptoSession {
       // A welcome only counts for the conversation it arrived in, and
       // only when every member it names is on the server's roster with
       // its bound key. A refusal leaves the device unchanged, so retry
-      // once with a fresh roster in case a member was just added.
+      // once with a fresh roster in case a member was just added. A device
+      // that holds a group for the conversation passes the server's epoch:
+      // a group behind it was left by a removal, and the welcome replaces
+      // it (decision 0018). A failed request throws, which leaves the
+      // welcome queued.
+      const serverEpoch = this.device.has_group(conversationId)
+        ? await this.serverEpoch(conversationId)
+        : null;
+      let refused: string | null = null;
       for (const refresh of [false, true]) {
+        const roster = await this.serverRoster(conversationId, refresh);
         try {
-          const roster = await this.serverRoster(conversationId, refresh);
-          this.device.process_welcome(conversationId, envelope.data, roster);
-          await this.persist();
-          await this.pinGroupKeys(conversationId);
-          break;
+          const outcome = this.device.process_welcome(
+            conversationId,
+            envelope.data,
+            roster,
+            serverEpoch ?? undefined,
+          ) as unknown as { kind: "joined" } | { kind: "refused"; reason: string };
+          if (outcome.kind === "joined") {
+            refused = null;
+            await this.persist();
+            await this.pinGroupKeys(conversationId);
+            break;
+          }
+          refused = outcome.reason;
         } catch (error) {
-          // Stale or foreign welcome; ignore like the CLI does.
+          // Stale, foreign or forged; ignore like the CLI does.
           if (refresh) console.warn("welcome rejected", error);
         }
+      }
+      if (refused !== null) {
+        // The welcome brings a device the server no longer lists: a later
+        // change overtook it. Ask to be welcomed again (decision 0020).
+        console.warn("welcome refused:", refused);
+        await this.askToRejoin(conversationId, "refused a welcome a later change overtook");
       }
       await this.ensureConversationKnown(conversationId);
       this.notify();
@@ -764,13 +1060,20 @@ export class CryptoSession {
       return false;
     }
     if (incoming.kind === "rejected") {
+      // Refused against the server's roster even when fresh: a later
+      // change overtook it, or it is not allowed. This device cannot
+      // follow the group past it, so it asks to be welcomed again
+      // (decision 0020). A failed request throws and leaves it queued.
       console.warn("commit refused:", incoming.reason);
+      await this.askToRejoin(conversationId, "refused a change to the group");
       return true;
     }
     if (incoming.kind === "commit") {
-      const after = [...(this.device.group_members(conversationId) as unknown as string[])];
+      const after = this.device.has_group(conversationId)
+        ? [...(this.device.group_members(conversationId) as unknown as string[])]
+        : [];
       await this.persist();
-      await this.pinGroupKeys(conversationId);
+      if (after.length > 0) await this.pinGroupKeys(conversationId);
       await this.noteRosterDiff(conversationId, before, after);
       this.notify();
       return true;
@@ -845,7 +1148,9 @@ export class CryptoSession {
         }
       }
     } else if (type === "attachment") {
-      if (!existing) {
+      // A blob id the server could not have issued is ignored, as the CLI
+      // does: it would only ever name a request path the sender chose.
+      if (!existing && isBlobId(String(app["blob_id"] ?? ""))) {
         await saveMessage({
           conversationId,
           messageId,

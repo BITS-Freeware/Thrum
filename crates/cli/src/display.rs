@@ -10,6 +10,7 @@
 /// text direction, replaced by its visible escape (`\u{1b}`, `\n`), so a
 /// printed line is exactly one line of the characters it shows.
 pub fn clean(text: &str) -> String {
+    use thrum_core::text::is_direction_control;
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_control() || is_direction_control(c) {
@@ -19,14 +20,6 @@ pub fn clean(text: &str) -> String {
         }
     }
     out
-}
-
-/// Characters that override or isolate text direction, or mark it.
-fn is_direction_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
 }
 
 /// `println!` with the formatted line passed through [`clean`].

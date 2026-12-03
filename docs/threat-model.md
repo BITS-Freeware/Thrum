@@ -1,6 +1,6 @@
 # Threat Model
 
-What we protect, who we protect it from, and what version 0.2.1 actually
+What we protect, who we protect it from, and what version 0.2.2 actually
 defends. Every adversary item ends in one of three ways: a test, a documented
 mitigation, or a documented limitation.
 
@@ -172,7 +172,7 @@ A legitimate member who misbehaves.
   and puts every id into a request path as one encoded segment.
   *(mitigation: tested in the CLI peer-text tests.)*
 
-## Out of scope in 0.2.1
+## Out of scope in 0.2.2
 
 - Anonymity from the server operator, or hiding who talks to whom.
 - Spam resistance beyond rate limiting of registration and login.

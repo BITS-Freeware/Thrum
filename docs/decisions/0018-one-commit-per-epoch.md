@@ -56,5 +56,7 @@ into a group state nobody else had (#46).
   by size and timing; it still cannot read them.
 - A member can stop another member's commit only by committing first,
   which any member could always do.
-- The web client still sends commits without an epoch and merges them at
-  once, so its own commits can still lose a race. It should follow.
+- The web client follows the same rules: it stages each commit, sends it
+  with its epoch, merges it once the server took it and sends a welcome
+  only after that. Before it encrypts, it reads the server's epoch and
+  catches up when its group is behind.

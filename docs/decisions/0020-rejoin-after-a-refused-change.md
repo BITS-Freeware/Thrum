@@ -71,5 +71,6 @@ The price is more moving parts and more commits.
   bound to that device's key. A member who clears a request without
   welcoming the device back delays it. That member could already deny
   service in other ways.
-- The web client does not ask or answer yet. It still refuses as before,
-  and members using the CLI answer requests from web devices.
+- The web client asks and answers too: a refused commit or welcome sends
+  the request and drops the group, and its sync replaces the leaves of
+  devices that asked.

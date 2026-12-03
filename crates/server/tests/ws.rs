@@ -510,3 +510,115 @@ async fn ending_a_device_closes_its_socket() {
         "deleted account's socket"
     );
 }
+
+/// Client messages are capped well below the library default: an auth
+/// frame padded past the cap is refused before it is read, and the socket
+/// closes without authenticating.
+#[tokio::test]
+async fn an_oversized_first_message_is_refused_before_auth() {
+    let app = TestApp::spawn().await;
+    let session = user(&app, "alice").await;
+    let token = session["token"].as_str().unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(&app.base))
+        .await
+        .expect("connect");
+    let frame = serde_json::to_string(&ClientFrame::Auth {
+        token: token.to_string(),
+    })
+    .unwrap();
+    // Valid JSON once the padding is skipped, but far over the cap.
+    let padded = format!("{frame}{}", " ".repeat(1024 * 1024));
+    let _ = ws.send(WsMessage::text(padded)).await;
+    assert_eq!(next_frame(&mut ws).await, None);
+
+    // A frame of normal size still authenticates.
+    let _ = connect_authed(&app.base, token).await;
+}
+
+/// Sockets that have not authenticated yet are limited per address; past
+/// the limit the upgrade is refused, and a place comes back when a socket
+/// authenticates or closes.
+#[tokio::test]
+async fn sockets_waiting_to_authenticate_are_limited_per_address() {
+    let app = TestApp::spawn().await;
+    let session = user(&app, "alice").await;
+    let token = session["token"].as_str().unwrap();
+    let limit = thrum_server::hub::PENDING_AUTH_PER_ADDRESS as usize;
+    let mut waiting = Vec::new();
+    for _ in 0..limit {
+        let (ws, _) = tokio_tungstenite::connect_async(ws_url(&app.base))
+            .await
+            .expect("connect");
+        waiting.push(ws);
+    }
+    let refused = tokio_tungstenite::connect_async(ws_url(&app.base)).await;
+    match refused {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), 503);
+        }
+        other => panic!("expected 503, got {:?}", other.map(|(_, r)| r.status())),
+    }
+    // One of the waiting sockets authenticates; its place is free again.
+    let mut first = waiting.remove(0);
+    send_frame(
+        &mut first,
+        &ClientFrame::Auth {
+            token: token.to_string(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_frame(&mut first).await,
+        Some(ServerFrame::AuthOk { .. })
+    ));
+    let _ = connect_authed(&app.base, token).await;
+}
+
+/// A client that stays connected but stops reading is disconnected once
+/// its outbound frames fill up, instead of the server keeping a copy of
+/// everything pushed to it. The messages wait in the queue for its next
+/// connection.
+#[tokio::test]
+async fn a_client_that_stops_reading_is_disconnected() {
+    let app = TestApp::spawn_with(thrum_server::config::Config {
+        messages_per_device_per_minute: 100_000,
+        queued_bytes_per_account: 0,
+        ..Default::default()
+    })
+    .await;
+    let alice = user(&app, "alice").await;
+    let bob = user(&app, "bob").await;
+    let alice_token = alice["token"].as_str().unwrap();
+    let bob_token = bob["token"].as_str().unwrap();
+    let bob_device = bob["device_id"].as_str().unwrap();
+    let conversation = conversation_id(&app, alice_token).await;
+    let mut ws = connect_authed(&app.base, bob_token).await;
+    caught_up(&mut ws).await;
+    assert!(app.state.hub.is_connected(bob_device));
+
+    // Bob reads nothing from here on.
+    let payload = vec![7u8; 32 * 1024];
+    let mut sent = 0;
+    while app.state.hub.is_connected(bob_device) && sent < 4000 {
+        send(&app, alice_token, &conversation, &payload).await;
+        sent += 1;
+    }
+    assert!(
+        !app.state.hub.is_connected(bob_device),
+        "still connected after {sent} messages"
+    );
+    assert!(sent > thrum_server::hub::OUTBOUND_FRAMES, "{sent}");
+    drop(ws);
+
+    // Everything is still queued for bob's next connection.
+    let mut ws = connect_authed(&app.base, bob_token).await;
+    let mut received = 0;
+    loop {
+        match next_frame_or_marker(&mut ws).await {
+            Some(ServerFrame::Message { .. }) => received += 1,
+            Some(ServerFrame::CaughtUp) => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(received, sent);
+}

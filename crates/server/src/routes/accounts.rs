@@ -108,7 +108,11 @@ pub async fn login(
 
 /// The address rate limits see: the socket address, or the forwarded client
 /// when the socket is a configured trusted proxy.
-fn client_addr(state: &AppState, peer: std::net::IpAddr, headers: &HeaderMap) -> std::net::IpAddr {
+pub(crate) fn client_addr(
+    state: &AppState,
+    peer: std::net::IpAddr,
+    headers: &HeaderMap,
+) -> std::net::IpAddr {
     let trusted: Vec<TrustedNet> = state
         .cfg
         .trusted_proxies

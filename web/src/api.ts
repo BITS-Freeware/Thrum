@@ -12,6 +12,14 @@ export class ApiError extends Error {
   }
 }
 
+export interface ConversationInfo {
+  id: string;
+  members: string[];
+  name?: string | null;
+  epoch?: number | null;
+  rejoin?: string[];
+}
+
 export interface Session {
   server: string;
   username: string;
@@ -188,11 +196,50 @@ export class Api {
     return body;
   }
 
-  async listConversations(): Promise<{ id: string; members: string[]; name?: string }[]> {
-    const body = await this.expectJson<
-      { id: string; members: string[]; name?: string }[]
-    >(await this.call("GET", "/v1/conversations"));
+  /**
+   * The caller's conversations. `epoch` is the group epoch after the last
+   * commit the server took (decision 0018), and `rejoin` the devices of
+   * members that asked to be welcomed again (decision 0020).
+   */
+  async listConversations(): Promise<ConversationInfo[]> {
+    const body = await this.expectJson<ConversationInfo[]>(
+      await this.call("GET", "/v1/conversations"),
+    );
     return body ?? [];
+  }
+
+  /**
+   * Send a commit built in epoch `epoch` (decision 0018). Returns the
+   * message id, or null when another commit already took the epoch. The
+   * server answers a resend of the last commit it took with that commit's
+   * id. `rejoined` lists devices the commit welcomes back.
+   */
+  async sendCommit(
+    conversationId: string,
+    payload: Uint8Array,
+    epoch: number,
+    rejoined: string[],
+  ): Promise<string | null> {
+    const query = new URLSearchParams({ commit_epoch: String(epoch) });
+    if (rejoined.length > 0) query.set("rejoined", rejoined.join(","));
+    const response = await this.call(
+      "POST",
+      `/v1/conversations/${encodeURIComponent(conversationId)}/messages?${query}`,
+      {
+        body: payload as unknown as BodyInit,
+        headers: { "content-type": "application/octet-stream" },
+      },
+    );
+    if (response.status === 409) return null;
+    const body = await this.expectJson<{ id: string }>(response);
+    return body.id;
+  }
+
+  /** Ask to be welcomed into a conversation again (decision 0020). */
+  async requestRejoin(conversationId: string): Promise<void> {
+    await this.expectOk(
+      await this.call("POST", `/v1/conversations/${encodeURIComponent(conversationId)}/rejoin`),
+    );
   }
 
   async addMembers(conversationId: string, members: string[]): Promise<string[]> {
