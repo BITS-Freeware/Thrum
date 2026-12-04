@@ -229,11 +229,14 @@ async fn invites_expire_and_honor_a_use_limit() {
     let dave = user(&app, "dave").await;
     let id = conversation(&app, &alice, &[]).await;
 
+    // The use limit is checked on an invite that cannot expire during the
+    // test. Expiry is stored in whole seconds, so a one-second invite can
+    // lapse within milliseconds of being made, before both redemptions land.
     let response = app
         .client
         .post(app.url(&format!("/v1/conversations/{id}/invites")))
         .bearer_auth(alice["token"].as_str().unwrap())
-        .json(&json!({ "ttl_seconds": 1, "max_uses": 2 }))
+        .json(&json!({ "ttl_seconds": 3600, "max_uses": 2 }))
         .send()
         .await
         .unwrap();
@@ -264,6 +267,8 @@ async fn invites_expire_and_honor_a_use_limit() {
         .unwrap();
     assert_eq!(response.status(), 404);
 
+    // Expiry: a one-second invite is gone two seconds later, however the
+    // second boundaries fall.
     let response = app
         .client
         .post(app.url(&format!("/v1/conversations/{id}/invites")))

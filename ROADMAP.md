@@ -99,3 +99,19 @@ Layout: a Cargo workspace with `crates/core`, `crates/server` and `crates/cli`, 
 - `CHANGELOG.md` and a `v0.1.0` tag.
 
 **Done when:** all checks are green, the self-hosting guide works from a clean checkout, and the tag exists.
+
+## After 0.1.0
+
+Milestones after 0.1.0 follow the same rules: one milestone at a time, its checks green in CI, and an entry in [STATUS.md](STATUS.md).
+
+## M8: Post-Quantum Key Agreement
+
+Design: [decision 0023](docs/decisions/0023-post-quantum-key-agreement.md). Traffic recorded today must stay unreadable if X25519 is broken later.
+
+- The hybrid MLS ciphersuite `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (X-Wing: ML-KEM-768 with X25519) from `openmls_rust_crypto` replaces the classical suite in the core, the CLI and the web client.
+- The server refuses key packages of any other suite; clients refuse MLS state saved under the old suite with a clear error.
+- MLS payloads larger than the message limit travel as blobs, so a Welcome at the group caps is delivered.
+- The CLI's TLS uses the `aws-lc-rs` provider and offers `X25519MLKEM768`; the self-hosting guide asks for a proxy that offers it and shows how to check.
+- `docs/threat-model.md` and `docs/PROMISES.md` state the new promise.
+
+**Done when:** every group any client creates uses the hybrid suite; a key package of another suite is refused by the server and by a client; old client state gives the documented error; a Welcome for 1,000 leaves is delivered; and the deterministic simulator passes its post-quantum checks on the release candidate.

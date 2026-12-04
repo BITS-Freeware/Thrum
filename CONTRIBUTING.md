@@ -60,6 +60,13 @@ When you add a network-facing parser, add a target in both layers.
 - Changes to the architecture, the stack, the scope, or a security property
   need a decision record: add a numbered file to `docs/decisions/`, or mark
   an older one replaced.
+- Fix the cause, not the symptom. When there is a choice between a complete,
+  lasting fix and a quicker, partial, or temporary one, take the complete one:
+  fix every instance of the defect, migrate existing data, add a test for the
+  failure that happened, and update the docs in the same change. A retry, a
+  sleep, a widened timeout, or a skipped test is not a fix. If an interim step
+  cannot be avoided, label it as temporary where it lives and open an issue for
+  the complete fix before it merges.
 - Keep commits small and green; write commit messages about the code.
 - This is a public repository: never commit secrets, tokens, or personal
   data, and keep test fixtures to obviously fake values.
