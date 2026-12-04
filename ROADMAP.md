@@ -108,12 +108,10 @@ Milestones after 0.1.0 follow the same rules: one milestone at a time, its check
 
 Design: [decision 0023](docs/decisions/0023-post-quantum-key-agreement.md). Traffic recorded today must stay unreadable if X25519 is broken later.
 
-- New conversations use the hybrid MLS ciphersuite `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (X-Wing: ML-KEM-768 with X25519) from `openmls_rust_crypto`, in the core, the CLI and the web client.
-- Protocol version 2: key packages in both suites, a per-suite key package stock on the server, signed capabilities that list the hybrid suite, and refusal of a classical key package from a device that advertises the hybrid one.
-- Existing conversations upgrade to a new group generation, bound to the old group by a key derived from its exporter, with one upgrade claim per generation granted by the server.
-- MLS payloads larger than the message limit travel as blobs, so a Welcome at the group caps fits in either suite.
+- The hybrid MLS ciphersuite `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (X-Wing: ML-KEM-768 with X25519) from `openmls_rust_crypto` replaces the classical suite in the core, the CLI and the web client.
+- The server refuses key packages of any other suite; clients refuse MLS state saved under the old suite with a clear error.
+- MLS payloads larger than the message limit travel as blobs, so a Welcome at the group caps is delivered.
 - The CLI's TLS uses the `aws-lc-rs` provider and offers `X25519MLKEM768`; the self-hosting guide asks for a proxy that offers it and shows how to check.
-- Version 1 clients are served for one release cycle and refused after it; clients show which conversations are still classical and which device holds each back.
-- `docs/threat-model.md` and `docs/PROMISES.md` say what is protected after an upgrade and what is not.
+- `docs/threat-model.md` and `docs/PROMISES.md` state the new promise.
 
-**Done when:** a mixed group of version 1 and version 2 devices stays classical and readable, upgrades within two rounds of syncs once the last version 1 device updates, and loses no message across the switch; a device outside the old group cannot join the new generation; a server that withholds hybrid key packages cannot make a version 2 group start classical; a Welcome for 1,000 leaves is delivered; and the deterministic simulator passes its mixed-version campaign on the release candidate.
+**Done when:** every group any client creates uses the hybrid suite; a key package of another suite is refused by the server and by a client; old client state gives the documented error; a Welcome for 1,000 leaves is delivered; and the deterministic simulator passes its post-quantum checks on the release candidate.
