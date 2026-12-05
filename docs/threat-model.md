@@ -86,6 +86,19 @@ On the path between client and server.
   M7, decision 0011.)*
 - Cannot break end-to-end encryption without breaking TLS *and* the server's
   MLS group keys, which the server does not hold.
+- Cannot read recorded traffic later by breaking X25519, for example with a
+  future quantum computer. Every key agreement in a conversation (Welcomes,
+  update paths, and so every message and attachment key) uses Thrum's one
+  MLS ciphersuite, `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, whose
+  KEM is X-Wing: ML-KEM-768 and X25519 together, so both must be broken.
+  The server stores no key package of another suite and clients accept
+  none, so nothing classical can be slipped into a group. The CLI's TLS
+  offers the hybrid `X25519MLKEM768` exchange first; whether a connection
+  gets it depends on the operator's proxy, which the self-hosting guide
+  asks to offer it. *(mitigation: decision 0023; tested in the core
+  post-quantum tests, the server key-package tests and the CLI TLS tests.
+  The suite's code point comes from an IETF draft and is provisional,
+  issue #63.)*
 - Registration and login limits follow the real client address only when the
   immediate peer is listed in `THRUM_TRUSTED_PROXIES`; otherwise
   `X-Forwarded-For` and `Forwarded` are ignored. IPv6 addresses are limited
@@ -176,7 +189,9 @@ A legitimate member who misbehaves.
 
 - Anonymity from the server operator, or hiding who talks to whom.
 - Spam resistance beyond rate limiting of registration and login.
-- Post-quantum key agreement beyond what OpenMLS itself provides.
+- Post-quantum signatures. Credentials are Ed25519 (decision 0023, choice
+  7): someone who can break it could forge as a member from then on, but
+  cannot read traffic recorded earlier.
 - Key transparency: verifying that a fetched key package really belongs to
   the claimed account beyond the credential check above.
 - Encrypted-at-rest client storage, or secure erasure of local key material.

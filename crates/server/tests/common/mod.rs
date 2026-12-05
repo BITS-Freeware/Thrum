@@ -6,6 +6,23 @@ use std::sync::{Arc, LazyLock, Mutex};
 use serde_json::Value;
 use thrum_core::mls::DeviceCrypto;
 
+/// An HTTP client for the tests. The tests speak plain HTTP to loopback,
+/// but reqwest builds its TLS settings anyway, and the workspace gives it
+/// no crypto provider of its own (the CLI passes one, decision 0023), so
+/// the tests pass one too.
+pub fn http_client() -> reqwest::Client {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
+        .build()
+        .expect("HTTP client")
+}
+
 /// MLS keys per device id, so that every package a test uploads for one
 /// device carries the same signature key, as a real client's do.
 static DEVICE_KEYS: LazyLock<Mutex<HashMap<String, Arc<DeviceCrypto>>>> =
@@ -111,7 +128,7 @@ impl TestApp {
         });
         Self {
             base: format!("http://{addr}"),
-            client: reqwest::Client::new(),
+            client: http_client(),
             blob_dir: dir.path().join("blobs"),
             db_path,
             state,

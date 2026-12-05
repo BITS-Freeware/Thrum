@@ -4,6 +4,8 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -34,7 +36,7 @@ async fn start(dir: &std::path::Path, env: &[(&str, &str)]) -> (Child, String) {
     }
     let mut child = command.spawn().expect("start server");
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
+    let client = common::http_client();
     for _ in 0..100 {
         if client.get(format!("{base}/healthz")).send().await.is_ok() {
             return (child, base);
@@ -71,13 +73,19 @@ async fn api_paths_are_json_beside_the_web_client() {
     std::fs::write(web.join("index.html"), "<!doctype html><title>web</title>").unwrap();
     let (child, base) = start(dir.path(), &[("THRUM_WEB_DIR", web.to_str().unwrap())]).await;
 
-    let response = reqwest::get(format!("{base}/v1/nope")).await.unwrap();
+    let response = common::http_client()
+        .get(format!("{base}/v1/nope"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 404);
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(body["error"], "not_found");
 
     // Client-side routes still get the web client.
-    let response = reqwest::get(format!("{base}/conversations/x"))
+    let response = common::http_client()
+        .get(format!("{base}/conversations/x"))
+        .send()
         .await
         .unwrap();
     assert_eq!(response.status(), 200);

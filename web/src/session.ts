@@ -5,6 +5,7 @@
 /// already encrypted; every incoming message is decrypted here.
 
 import {
+  blobMatches,
   decodeAppMessage,
   decodeEnvelope,
   decodePayload,
@@ -14,12 +15,13 @@ import {
   deviceFromJson,
   encodeAppMessage,
   encodeClientFrame,
-  encodeEnvelope,
   encryptFile,
   newFileKey,
   new_device,
   plan_rejoins,
   plan_roster,
+  prepareEnvelope,
+  prepareEnvelopeAsBlob,
   type DeviceState,
 } from "./wasm/thrum_wasm.js";
 import { isBlobId } from "./text";
@@ -45,6 +47,22 @@ interface Staged {
   commit: Uint8Array;
   rejoined: string[];
 }
+
+/** What `prepareEnvelope` returns: the relay payload, and the blob to upload first. */
+type PreparedEnvelope = {
+  payload: Uint8Array;
+  blob: { id: string; bytes: Uint8Array } | null;
+};
+
+/** What `decodeEnvelope` returns: inline MLS bytes, or the blob that holds them. */
+type DecodedEnvelope = {
+  kind: "mls" | "welcome";
+  data?: Uint8Array;
+  blob?: { id: string; size: number; sha256: string };
+};
+
+/** Downloads of a message's blob before a copy that does not match counts as never sent. */
+const BLOB_TRIES = 3;
 
 /** Bytes of randomness in a blob id: 16 bytes, hex encoded. */
 function newBlobId(): string {
@@ -415,12 +433,13 @@ export class CryptoSession {
   private async sendStaged(conversationId: string, staged: Staged): Promise<boolean> {
     if (!this.device) throw new Error("not logged in");
     await this.persist();
-    const payload = encodeEnvelope("mls", staged.commit);
     let lastError: unknown = new Error("the commit was not sent");
     for (let attempt = 0; attempt < 3; attempt += 1) {
       let id: string | null;
       try {
-        id = await this.api.sendCommit(conversationId, payload, staged.epoch, staged.rejoined);
+        id = await this.sendMls("mls", staged.commit, (payload) =>
+          this.api.sendCommit(conversationId, payload, staged.epoch, staged.rejoined),
+        );
       } catch (error) {
         if (error instanceof ApiError && error.status === 0) {
           lastError = error;
@@ -472,9 +491,74 @@ export class CryptoSession {
     if (!this.device) throw new Error("not logged in");
     const welcome = this.device.unsent_welcome(conversationId) as unknown as Uint8Array | null;
     if (!welcome) return;
-    await this.api.sendMessage(conversationId, encodeEnvelope("welcome", welcome));
+    await this.sendMls("welcome", welcome, (payload) =>
+      this.api.sendMessage(conversationId, payload),
+    );
     this.device.welcome_sent(conversationId);
     await this.persist();
+  }
+
+  /**
+   * Send MLS bytes with `send`, which posts one relay payload. Mirrors the
+   * CLI's `send_mls`: the bytes ride in the envelope when it fits in the
+   * relay's message limit, and go to the blob store first otherwise
+   * (decision 0023). A server whose limit is lower than the default
+   * answers 413, and the same bytes go as a blob.
+   */
+  private async sendMls<T>(
+    kind: "mls" | "welcome",
+    bytes: Uint8Array,
+    send: (payload: Uint8Array) => Promise<T>,
+  ): Promise<T> {
+    const prepared = prepareEnvelope(kind, bytes) as unknown as PreparedEnvelope;
+    try {
+      return await this.sendPrepared(prepared, send);
+    } catch (error) {
+      const tooLarge =
+        error instanceof ApiError && error.status === 413 && error.code === "message_too_large";
+      if (prepared.blob !== null || !tooLarge) throw error;
+      const asBlob = prepareEnvelopeAsBlob(kind, bytes) as unknown as PreparedEnvelope;
+      return await this.sendPrepared(asBlob, send);
+    }
+  }
+
+  private async sendPrepared<T>(
+    prepared: PreparedEnvelope,
+    send: (payload: Uint8Array) => Promise<T>,
+  ): Promise<T> {
+    if (prepared.blob) {
+      try {
+        await this.api.uploadBlob(prepared.blob.id, prepared.blob.bytes);
+      } catch (error) {
+        // The id is the digest of the bytes, so the blob is there already:
+        // an earlier try stored it and its answer was lost.
+        const stored = error instanceof ApiError && error.status === 409;
+        if (!stored || error.code !== "blob_exists") throw error;
+      }
+    }
+    return await send(prepared.payload);
+  }
+
+  /**
+   * The MLS bytes an envelope carries, fetched from the blob store when
+   * they are not inline. Mirrors the CLI's `envelope_bytes`: null when
+   * there are none to process (the blob is gone, or every download
+   * differs from the digest the sender put in the envelope); throws when
+   * the blob store cannot be reached, which leaves the frame queued.
+   */
+  private async envelopeBytes(envelope: DecodedEnvelope): Promise<Uint8Array | null> {
+    if (envelope.data) return envelope.data;
+    if (!envelope.blob) return null;
+    for (let attempt = 0; attempt < BLOB_TRIES; attempt += 1) {
+      const bytes = await this.api.fetchBlob(envelope.blob.id);
+      if (bytes === null) {
+        console.warn("the blob that held a message is gone; dropped");
+        return null;
+      }
+      if (blobMatches(envelope.blob, bytes)) return bytes;
+    }
+    console.warn("a message's blob does not match the digest it was sent with; dropped");
+    return null;
   }
 
   /**
@@ -645,8 +729,9 @@ export class CryptoSession {
     const appBytes = encodeAppMessage(app);
     const wire = this.device.encrypt(conversationId, appBytes);
     await this.persist();
-    const payload = encodeEnvelope("mls", wire);
-    const id = await this.api.sendMessage(conversationId, payload);
+    const id = await this.sendMls("mls", wire, (payload) =>
+      this.api.sendMessage(conversationId, payload),
+    );
     await this.recordOwnMessage(conversationId, id, app as Record<string, unknown>);
     return id;
   }
@@ -967,14 +1052,14 @@ export class CryptoSession {
     payload: Uint8Array,
   ): Promise<boolean> {
     if (!this.device) throw new Error("not logged in");
-    const envelope = (await decodeEnvelope(payload)) as unknown as
-      | { kind: "mls" | "welcome"; data: Uint8Array }
-      | null;
+    const envelope = (await decodeEnvelope(payload)) as unknown as DecodedEnvelope | null;
     if (!envelope) {
       // Undecodable payload: no later state can read it, so drop it.
       console.warn("message", messageId, "has an undecodable envelope; dropped");
       return true;
     }
+    const data = await this.envelopeBytes(envelope);
+    if (!data) return true;
     if (envelope.kind === "welcome") {
       // A welcome only counts for the conversation it arrived in, and
       // only when every member it names is on the server's roster with
@@ -993,7 +1078,7 @@ export class CryptoSession {
         try {
           const outcome = this.device.process_welcome(
             conversationId,
-            envelope.data,
+            data,
             roster,
             serverEpoch ?? undefined,
           ) as unknown as { kind: "joined" } | { kind: "refused"; reason: string };
@@ -1038,7 +1123,7 @@ export class CryptoSession {
       try {
         incoming = this.device.process_incoming(
           conversationId,
-          envelope.data,
+          data,
           roster,
         ) as unknown as Processed;
       } catch (error) {

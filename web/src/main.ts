@@ -12,6 +12,7 @@ import {
   loadMessages,
   saveMessage,
   type StoredMessage,
+  wipeEverything,
 } from "./db";
 
 const screen = document.getElementById("screen") as HTMLElement;
@@ -867,6 +868,40 @@ function renderOtherTabNotice(): void {
   screen.append(main);
 }
 
+/**
+ * This browser's saved device is from a Thrum version before post-quantum
+ * key agreement (decision 0023). Nothing converts it: offer to start over
+ * with fresh browser storage, and wait until the person chooses to.
+ */
+function renderOldStateNotice(message: string): Promise<void> {
+  return new Promise((done) => {
+    screen.replaceChildren();
+    const main = document.createElement("main");
+    main.className = "auth";
+    const heading = document.createElement("h1");
+    heading.textContent = "This browser's Thrum data is from an older version";
+    const text = document.createElement("p");
+    text.textContent =
+      "Thrum now uses post-quantum key agreement, and the keys, conversations and " +
+      "messages this browser saved before cannot be used with it. Start over to " +
+      "clear them from this browser, then log in again.";
+    const detail = document.createElement("p");
+    detail.textContent = message;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Start over";
+    button.addEventListener("click", () => {
+      button.disabled = true;
+      void (async () => {
+        await wipeEverything();
+        done();
+      })();
+    });
+    main.append(heading, text, detail, button);
+    screen.append(main);
+  });
+}
+
 /** Boot: take the device lock, restore a stored session, then render. */
 void (async () => {
   ensureSourceLink();
@@ -874,8 +909,12 @@ void (async () => {
   try {
     session = await CryptoSession.restore(window.location.origin);
   } catch (error) {
-    console.warn("could not restore session", error);
     session = null;
+    if (error instanceof Error && error.name === "OldStateError") {
+      await renderOldStateNotice(error.message);
+    } else {
+      console.warn("could not restore session", error);
+    }
   }
   if (session) {
     // Connect first: sync waits for the queued frames to be applied.

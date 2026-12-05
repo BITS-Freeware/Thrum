@@ -6,6 +6,44 @@ All notable changes to Thrum are documented here. The format follows
 
 ## [Unreleased]
 
+This version cannot talk to 0.2.x clients or servers, and clients refuse
+state saved by 0.2.x: start every client over with fresh state (see
+"Upgrading" in the self-hosting guide).
+
+### Security
+
+- Post-quantum key agreement (decision 0023). Thrum's one MLS ciphersuite
+  is now `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, whose KEM,
+  X-Wing, combines ML-KEM-768 with X25519, so traffic recorded today stays
+  secret unless both are broken. Every key package and group the core, the
+  CLI and the web client make uses it, and every leaf advertises only it.
+  The server refuses a key package of any other suite with `400
+  unsupported_ciphersuite`, clients refuse such packages and welcomes, and
+  a migration drops the classical key packages a server stored before.
+  The suite's code point is provisional (issue #63). Signatures stay
+  Ed25519.
+- The CLI's TLS runs on rustls with the `aws-lc-rs` provider and offers
+  the hybrid `X25519MLKEM768` key exchange first, falling back to X25519,
+  P-256 and P-384. No crate in the build uses `ring` any more. The
+  self-hosting guide asks for a proxy that offers `X25519MLKEM768` and
+  shows how to check.
+
+### Changed
+
+- An MLS payload whose envelope would pass the relay's message limit goes
+  to the blob store, and the envelope names the blob with its size and
+  SHA-256 (`{"kind":…,"blob":{"id","size","sha256"}}`). Hybrid Welcomes
+  for groups at the default caps are several megabytes. A blob that does
+  not match its digest is fetched again up to three times, then dropped,
+  so it cannot hold up the queue behind it. Blob size and quota limits
+  apply as for attachments.
+- Saved client state records its ciphersuite. State from 0.2.x is refused:
+  the CLI names the files to remove, and the web client offers to start
+  over and clears its browser storage.
+- `openmls`, `openmls_rust_crypto` and `openmls_basic_credential` are
+  pinned to exact versions. Dependencies build optimized in debug and test
+  builds, which keeps tests at the default caps fast.
+
 ## [0.2.2] - 2026-12-03
 
 This release fixes the issues described in the repository's

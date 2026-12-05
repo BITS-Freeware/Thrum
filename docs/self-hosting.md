@@ -210,6 +210,9 @@ server {
     ssl_certificate     /etc/letsencrypt/live/chat.example.org/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/chat.example.org/privkey.pem;
     add_header Strict-Transport-Security "max-age=31536000" always;
+    # Post-quantum key exchange first (needs nginx built with OpenSSL 3.5
+    # or later); see "Post-quantum TLS" below.
+    ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1;
 
     # Above THRUM_ATTACHMENT_MAX_BYTES (20 MiB by default); nginx's own
     # default of 1 MiB refuses most attachments.
@@ -253,6 +256,33 @@ The same proxy can also serve the web client's static files itself
 instead of `THRUM_WEB_DIR`; both work, because the client always talks
 to its own origin.
 
+### Post-quantum TLS
+
+Conversations are end-to-end encrypted with hybrid post-quantum key
+agreement whatever the proxy does (decision 0023). TLS still protects
+passwords, session tokens and metadata, so the proxy should offer the
+hybrid key exchange `X25519MLKEM768` as well. Traffic recorded today then
+stays unreadable even if X25519 is broken later. The CLI offers it first,
+and current browsers do too.
+
+- **nginx** needs to be built with OpenSSL 3.5 or later. Name the groups
+  with `ssl_ecdh_curve` as in the example above rather than relying on the
+  library's default list.
+- **Caddy** 2.10 and later offers it by default.
+
+Check from a machine with OpenSSL 3.5 or later:
+
+```sh
+openssl s_client -connect chat.example.org:443 -groups X25519MLKEM768 </dev/null 2>/dev/null \
+  | grep "Negotiated TLS1.3 group"
+```
+
+It prints `Negotiated TLS1.3 group: X25519MLKEM768` when the proxy offers
+the hybrid exchange, and nothing (a failed handshake) when it does not.
+Running the same command with `-groups X25519` shows that the check itself
+works. A proxy without the hybrid exchange still works; its connections
+are classical.
+
 ## Backups
 
 - **SQLite**: stop the server, then copy the database file and the blob
@@ -287,6 +317,14 @@ Pull the new version and restart the server. Migrations run
 automatically at startup and are forward-only. Client upgrades are
 independent; old clients keep working until the protocol changes (the
 roadmap tracks compatibility).
+
+The version after 0.2.2 is such a change: it moves every conversation to
+post-quantum key agreement (decision 0023) and carries nothing over.
+Upgrade the server and every client together. Accounts and devices stay,
+but conversations from before cannot be read, and each client starts over:
+the CLI refuses its old state and names the files to remove (then log in
+again), and the web client offers to start over, which clears its browser
+storage.
 
 ## What the operator can and cannot see
 

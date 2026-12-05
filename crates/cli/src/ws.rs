@@ -82,10 +82,15 @@ async fn run(
     mut emit: impl FnMut(String),
 ) -> Result<(), String> {
     let url = ws_url(&session.server)?;
-    let stream = tokio_tungstenite::connect_async(url)
-        .await
-        .map_err(|error| format!("websocket connect failed: {error}"))?
-        .0;
+    let stream = tokio_tungstenite::connect_async_tls_with_config(
+        url,
+        None,
+        false,
+        Some(tokio_tungstenite::Connector::Rustls(crate::tls::config())),
+    )
+    .await
+    .map_err(|error| format!("websocket connect failed: {error}"))?
+    .0;
     let (mut sink, mut source) = stream.split();
 
     let auth = ClientFrame::Auth {

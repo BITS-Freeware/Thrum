@@ -445,6 +445,44 @@ is withdrawn, the entry stays with the reason.
   listed parsers (decision 0011 leaves them to axum and serde); the web
   client rendering a name or message as HTML.
 
+## Post-quantum key agreement
+
+### P39. All key agreement in a conversation is hybrid ML-KEM-768 and X25519
+
+- **Source**: decision 0023 choices 1-3; docs/threat-model.md (network
+  attacker).
+- **Checked by**: `thrum-core` `post_quantum::the_one_suite_is_the_hybrid_one`,
+  `every_key_package_and_group_uses_the_hybrid_suite`,
+  `a_classical_key_package_is_refused_everywhere`,
+  `a_classical_welcome_is_refused`,
+  `state_from_before_the_switch_is_refused_with_a_clear_error`;
+  `thrum-server` `keypackages::a_key_package_of_another_ciphersuite_is_refused`;
+  `thrum-cli` `old_state::old_state_gives_the_documented_error`; the web
+  e2e test "a device saved before post-quantum key agreement asks to start
+  over".
+- **Could break under**: an OpenMLS update that renumbers or drops the
+  draft suite (the versions are pinned exactly; issue #63 moves to the
+  final code point); a new path that builds a key package or group without
+  the one suite; a server that hands out packages stored before the switch.
+
+### P40. An MLS payload too large for one message still arrives, through the blob store
+
+- **Source**: decision 0023 choice 5.
+- **Checked by**: `thrum-core`
+  `post_quantum::a_welcome_for_a_thousand_leaves_travels_as_a_blob_and_opens`
+  and the `envelope` tests; `thrum-cli`
+  `large_handshakes::commits_and_welcomes_past_the_message_limit_go_as_blobs`
+  and `a_blob_that_does_not_match_its_digest_is_dropped_without_blocking`;
+  the web e2e test "messages that can never be read are dropped, not
+  replayed" (malformed and missing blobs). Partial: the 1,000-leaf Welcome
+  is built and opened in the core test, not sent through a running server,
+  and the web client's sending side is covered only by the shared core
+  code.
+- **Could break under**: blob retention shorter than the queue's seven
+  days; an admin who reaches the daily upload quota adding many devices to
+  a group at the caps; a queued message whose blob was deleted with its
+  sender's account.
+
 ## Documented limitations
 
 These are claims about what Thrum does not protect. A test campaign checks
@@ -478,6 +516,12 @@ that each limit is no wider than stated.
 - **L11.** A last-resort key package's init key is reused for every group
   joined through it until the device tops up (docs/threat-model.md,
   curious server operator).
+- **L12.** Signatures are Ed25519 only. Someone who can break it can forge
+  as a member from then on, but cannot read traffic recorded earlier
+  (decision 0023 choice 7; docs/threat-model.md, out of scope).
+- **L13.** Whether a connection's TLS is post-quantum depends on the
+  operator's proxy; the CLI offers `X25519MLKEM768` first and accepts a
+  classical exchange (decision 0023 choice 6; docs/self-hosting.md).
 
 ## Documentation corrections found while writing this list
 

@@ -8,7 +8,9 @@
 //! failure reproduces from its seed. Deep coverage-guided fuzzing of the
 //! same parsers lives under `fuzz/` (see docs/decisions/0011).
 
-use thrum_core::envelope::{AppMessage, Envelope, decode_envelope, encode_envelope};
+use thrum_core::envelope::{
+    AppMessage, Body, Envelope, Kind, Outgoing, decode_envelope, encode_envelope,
+};
 use thrum_core::mls::{DeviceCrypto, Incoming};
 use thrum_core::protocol::{ClientFrame, ServerFrame, decode_payload, encode_payload};
 
@@ -120,12 +122,20 @@ const MLS_ITERS: usize = 1024;
 #[test]
 fn fuzz_decode_envelope_never_panics() {
     let mut rng = Rng::new(0xE0_00_00_01);
-    let valid = encode_envelope(&Envelope::mls(b"payload bytes"));
+    let inline = encode_envelope(&Envelope::mls(b"payload bytes"));
+    let blob = Outgoing::as_blob(Kind::Welcome, b"payload bytes").payload;
     for _ in 0..ITERS {
-        let raw = rng.mutate(&valid);
-        if let Some(envelope) = decode_envelope(&raw) {
-            // Whatever decoded must also expose its data without panicking.
-            let _ = envelope.data();
+        for valid in [&inline, &blob] {
+            let raw = rng.mutate(valid);
+            if let Some(envelope) = decode_envelope(&raw) {
+                // Whatever decoded must also expose its data, or its blob
+                // reference, without panicking.
+                let _ = envelope.data();
+                if let Some(blob) = envelope.blob() {
+                    let _ = blob.has_valid_id();
+                    let _ = blob.matches(b"payload bytes");
+                }
+            }
         }
         let _ = decode_envelope(&rng.random_vec(64));
     }
@@ -137,7 +147,7 @@ fn fuzz_envelope_data_never_panics() {
     for _ in 0..ITERS {
         let encoded = encode_payload(&rng.random_vec(32));
         let encoded = rng.mutate_text(&encoded);
-        let _ = Envelope::Mls { data: encoded }.data();
+        let _ = Envelope::Mls(Body::Inline { data: encoded }).data();
     }
 }
 

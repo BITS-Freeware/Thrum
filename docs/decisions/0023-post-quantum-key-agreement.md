@@ -75,7 +75,7 @@ carry existing conversations, key packages or client state forward.
    larger: a key package grows from 297 to 2,667 bytes, and a Welcome with
    the ratchet tree from 36 KB to 270 KB at 100 leaves. With the default
    caps of 50 members and 20 devices each, a group can reach 1,000 leaves,
-   and its Welcome then exceeds `THRUM_MESSAGE_MAX_BYTES` (256 KiB) once
+   and its Welcome then exceeds the relay's message limit (256 KiB) once
    base64-encoded in the envelope; the classical suite already did at
    about 550 leaves. An MLS payload larger than the message limit is
    uploaded as a blob, already encrypted by MLS, and the envelope carries
@@ -92,6 +92,31 @@ carry existing conversations, key packages or client state forward.
    suite OpenMLS offers (ML-DSA-44) drops the classical half, and hybrid
    signatures are not settled in the MLS drafts. A later decision takes
    them up.
+
+## Implementation notes
+
+Added when the change was built (roadmap M8):
+
+- `openmls_rust_crypto`'s feature turns the suite on. `openmls`'s own
+  feature of the same name is left off: it only adds the draft suites to
+  OpenMLS's default leaf capabilities, and it makes cargo resolve OpenMLS's
+  optional SQLite storage, whose `libsqlite3-sys` clashes with the one
+  `sqlx` links. Thrum sets every leaf's capabilities to its one suite
+  instead, so no leaf claims a suite Thrum refuses.
+- Saved client state records the suite it was made for. State without it
+  is refused with `MlsError::OldState`; the CLI names the files to remove
+  and the web client offers to start over.
+- A blob that carries MLS bytes is named by the first 32 hex digits of
+  their SHA-256, so a retried upload names the same blob, and the envelope
+  carries the full digest and size. A receiver downloads a blob that does
+  not match up to three times, then drops the message, so a damaged
+  download is fetched again but a sender who names a digest no blob
+  matches cannot hold up anyone's queue. A client tries the envelope inline
+  when it fits the default limit; a server configured lower answers `413`
+  and the client sends the bytes as a blob.
+- The CLI names its key exchange groups explicitly, `X25519MLKEM768`
+  first, then X25519, P-256 and P-384, rather than relying on the
+  provider's default order. No crate in the build uses `ring` any more.
 
 ## Consequences
 

@@ -38,6 +38,10 @@ content.
    epoch it was built in, and the server takes one commit per epoch, so
    two devices changing the group at once cannot both go through
    (decision 0018).
+   All groups use one hybrid post-quantum ciphersuite, X-Wing (ML-KEM-768
+   with X25519); the server stores no key package of another suite
+   (decision 0023). A commit or welcome too large for one message goes to
+   the blob store, and the message names the blob.
 4. Application messages are MLS application messages: opaque ciphertext plus
    routing metadata. The server forwards them to the other devices in the
    conversation over WebSocket, and queues them for devices that are offline
