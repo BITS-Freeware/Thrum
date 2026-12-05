@@ -115,3 +115,5 @@ Design: [decision 0023](docs/decisions/0023-post-quantum-key-agreement.md). Traf
 - `docs/threat-model.md` and `docs/PROMISES.md` state the new promise.
 
 **Done when:** every group any client creates uses the hybrid suite; a key package of another suite is refused by the server and by a client; old client state gives the documented error; a Welcome for 1,000 leaves is delivered; and the deterministic simulator passes its post-quantum checks on the release candidate.
+
+**Status:** built on `main` (2026-12-05), with tests for each point but the last (`docs/PROMISES.md` P39 and P40). The simulator's post-quantum checks are next.

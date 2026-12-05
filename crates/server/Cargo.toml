@@ -32,6 +32,12 @@ percent-encoding = "2"
 uuid.workspace = true
 
 [dev-dependencies]
+# Only to build key packages of another ciphersuite, which the server
+# must refuse (decision 0023).
+openmls = "=0.9.2"
+openmls_basic_credential = "=0.6.0"
+openmls_rust_crypto = "=0.6.0"
 reqwest.workspace = true
+rustls.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true

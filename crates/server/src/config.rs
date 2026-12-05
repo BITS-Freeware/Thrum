@@ -111,7 +111,7 @@ impl Default for Config {
             messages_per_device_per_minute: 120,
             queued_bytes_per_account: 100 * 1024 * 1024,
             source_url: DEFAULT_SOURCE_URL.to_string(),
-            message_max_bytes: 256 * 1024,
+            message_max_bytes: thrum_core::envelope::MESSAGE_MAX_BYTES,
             queue_ttl_seconds: 7 * 24 * 60 * 60,
             attachment_max_bytes: 20 * 1024 * 1024,
             daily_upload_bytes: 100 * 1024 * 1024,

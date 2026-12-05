@@ -455,10 +455,21 @@ pub fn new_device(identity: String) -> DeviceState {
 
 /// Reconstruct a device from [`DeviceState::toJSON`] output.
 #[wasm_bindgen(js_name = deviceFromJson)]
+///
+/// State saved before the hybrid ciphersuite throws an `Error` named
+/// `OldStateError`: nothing converts it (decision 0023), and the page has
+/// to start over with fresh browser storage.
 pub fn device_from_json(json: &str) -> Result<DeviceState, JsValue> {
     DeviceCrypto::from_json(json)
         .map(|inner| DeviceState { inner })
-        .map_err(js_error)
+        .map_err(|error| match error {
+            core::mls::MlsError::OldState => {
+                let js = js_sys::Error::new(&error.to_string());
+                js.set_name("OldStateError");
+                js.into()
+            }
+            error => js_error(error),
+        })
 }
 
 /// Generate a fresh per-file key and nonce as
@@ -561,40 +572,86 @@ pub fn decode_server_frame(text: &str) -> Result<JsValue, JsValue> {
     to_value(&frame).map_err(js_error)
 }
 
-/// Wrap serialized MLS bytes as the relay payload (JSON envelope string).
-#[wasm_bindgen(js_name = encodeEnvelope)]
-pub fn encode_envelope(kind: &str, data: Uint8Array) -> Result<Uint8Array, JsValue> {
-    use core::envelope::{Envelope, encode_envelope as encode};
-    let envelope = match kind {
-        "mls" => Envelope::mls(&bytes(data)),
-        "welcome" => Envelope::welcome(&bytes(data)),
-        other => {
-            return Err(JsValue::from_str(&format!(
-                "unknown envelope kind {other:?}"
-            )));
-        }
-    };
-    Ok(array(&encode(&envelope)))
+fn envelope_kind(kind: &str) -> Result<core::envelope::Kind, JsValue> {
+    match kind {
+        "mls" => Ok(core::envelope::Kind::Mls),
+        "welcome" => Ok(core::envelope::Kind::Welcome),
+        other => Err(JsValue::from_str(&format!(
+            "unknown envelope kind {other:?}"
+        ))),
+    }
 }
 
-/// Parse a relay payload into `{ kind, data: Uint8Array }`, or null.
+fn outgoing_object(outgoing: core::envelope::Outgoing) -> Result<JsValue, JsValue> {
+    let blob = match outgoing.blob {
+        Some((blob, bytes)) => object(&[("id", blob.id.into()), ("bytes", array(&bytes).into())])?,
+        None => JsValue::NULL,
+    };
+    object(&[("payload", array(&outgoing.payload).into()), ("blob", blob)])
+}
+
+/// Wrap serialized MLS bytes for the relay, as the CLI does:
+/// `{ payload: Uint8Array, blob: { id, bytes: Uint8Array } | null }`.
+/// The bytes ride in the envelope when it fits in the relay's default
+/// message limit; otherwise `blob` holds them, to upload under `id` before
+/// sending `payload` (decision 0023).
+#[wasm_bindgen(js_name = prepareEnvelope)]
+pub fn prepare_envelope(kind: &str, data: Uint8Array) -> Result<JsValue, JsValue> {
+    let outgoing = core::envelope::Outgoing::new(
+        envelope_kind(kind)?,
+        &bytes(data),
+        core::envelope::MESSAGE_MAX_BYTES,
+    );
+    outgoing_object(outgoing)
+}
+
+/// [`prepare_envelope`], with the bytes always in a blob: for a server
+/// that answered `413 message_too_large` to the inline envelope.
+#[wasm_bindgen(js_name = prepareEnvelopeAsBlob)]
+pub fn prepare_envelope_as_blob(kind: &str, data: Uint8Array) -> Result<JsValue, JsValue> {
+    outgoing_object(core::envelope::Outgoing::as_blob(
+        envelope_kind(kind)?,
+        &bytes(data),
+    ))
+}
+
+/// Parse a relay payload into `{ kind, data: Uint8Array }` when the MLS
+/// bytes are inline, `{ kind, blob: { id, size, sha256 } }` when they are
+/// in the blob store, or null when it is malformed.
 #[wasm_bindgen(js_name = decodeEnvelope)]
 pub fn decode_envelope(payload: Uint8Array) -> Result<JsValue, JsValue> {
-    use core::envelope::{Envelope, decode_envelope as decode};
-    let decoded = match decode(&bytes(payload)) {
-        Some(decoded) => decoded,
-        None => return Ok(JsValue::NULL),
-    };
-    let (kind, data_base64) = match &decoded {
-        Envelope::Mls { data } => ("mls", data),
-        Envelope::Welcome { data } => ("welcome", data),
-    };
-    // Bad base64 inside a valid envelope is as undecodable as a bad
-    // envelope, not an empty message.
-    let Some(data) = decode_payload(data_base64) else {
+    use core::envelope::{Kind, decode_envelope as decode};
+    let Some(decoded) = decode(&bytes(payload)) else {
         return Ok(JsValue::NULL);
     };
-    object(&[("kind", (*kind).into()), ("data", array(&data).into())])
+    let kind = match decoded.kind() {
+        Kind::Mls => "mls",
+        Kind::Welcome => "welcome",
+    };
+    if let Some(blob) = decoded.blob() {
+        // An id a server could not have issued never goes into a request.
+        if !blob.has_valid_id() {
+            return Ok(JsValue::NULL);
+        }
+        return object(&[
+            ("kind", kind.into()),
+            ("blob", to_value(blob).map_err(js_error)?),
+        ]);
+    }
+    // Bad base64 inside a valid envelope is as undecodable as a bad
+    // envelope, not an empty message.
+    let Some(data) = decoded.data() else {
+        return Ok(JsValue::NULL);
+    };
+    object(&[("kind", kind.into()), ("data", array(&data).into())])
+}
+
+/// Whether downloaded `data` are the bytes the `blob` from
+/// [`decode_envelope`] names (its size and SHA-256).
+#[wasm_bindgen(js_name = blobMatches)]
+pub fn blob_matches(blob: JsValue, data: Uint8Array) -> Result<bool, JsValue> {
+    let blob: core::envelope::BlobRef = serde_wasm_bindgen::from_value(blob).map_err(js_error)?;
+    Ok(blob.matches(&bytes(data)))
 }
 
 /// Encode bytes as the base64 the relay protocol expects.

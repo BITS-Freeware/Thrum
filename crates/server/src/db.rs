@@ -246,3 +246,55 @@ mod redaction_tests {
         assert!(clean.contains("postgres://thrum:***@db:5432/thrum"));
     }
 }
+
+#[cfg(test)]
+mod migration_tests {
+    use super::{Backend, connect, migrations};
+    use sqlx::AnyPool;
+
+    /// Decision 0023: a database upgraded to the hybrid suite keeps no
+    /// classical key package to hand out.
+    #[tokio::test]
+    async fn key_packages_from_before_the_hybrid_suite_are_dropped() {
+        sqlx::any::install_default_drivers();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sqlite");
+        let pool = AnyPool::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        let mut before = migrations(Backend::Sqlite);
+        before.migrations = before
+            .migrations
+            .iter()
+            .filter(|migration| migration.version < 16)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        before.run(&pool).await.unwrap();
+        for statement in [
+            "INSERT INTO users (username, password_hash, created_at) VALUES ('alice', 'x', 0)",
+            "INSERT INTO devices (id, user_id, token_hash, created_at)
+             SELECT 'd1', id, 'h', 0 FROM users WHERE username = 'alice'",
+            "INSERT INTO key_packages (id, device_id, content, created_at) VALUES ('k1', 'd1', x'00', 0)",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        let devices_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let (pool, _) = connect(path.to_str().unwrap()).await.unwrap();
+        let packages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM key_packages")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(packages, 0);
+        let devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(devices, devices_before, "accounts and devices stay");
+    }
+}

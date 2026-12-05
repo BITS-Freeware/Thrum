@@ -19,7 +19,8 @@ decision here is how Thrum uses it, not which library to use.
    conversation UUID as bytes, so clients can map relay conversations to MLS
    groups without extra state.
 3. **Ciphersuite** `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`, one for the
-   whole system. Wire format policy `PURE_CIPHERTEXT`: handshake messages
+   whole system. *(Replaced by decision 0023: the one suite is now the
+   hybrid `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`.)* Wire format policy `PURE_CIPHERTEXT`: handshake messages
    (commits, welcomes' group info) and application messages all travel as MLS
    ciphertext. The server already knows conversation membership because it
    enforces fan-out, so hiding membership changes buys nothing extra.
@@ -28,6 +29,8 @@ decision here is how Thrum uses it, not which library to use.
    creator sends as an ordinary (opaque) conversation payload.
 5. **Payload envelope (client-side, inside the opaque relay payload).** The
    relay payload is JSON: `{"v":1,"kind":"welcome"|"mls","data":<base64>}`.
+   *(Decision 0023 adds a second form for bytes too large for one message:
+   `{"kind":…,"blob":{"id","size","sha256"}}`, the bytes in the blob store.)*
    `welcome` carries a TLS-serialized `Welcome`, `mls` a TLS-serialized MLS
    message (commit or application). The server cannot tell them apart.
 6. **Control flow per conversation event:**

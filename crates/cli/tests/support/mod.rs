@@ -13,13 +13,18 @@ pub struct Server {
 
 impl Server {
     pub async fn spawn() -> Self {
+        Self::spawn_with(thrum_server::config::Config::default()).await
+    }
+
+    /// A server with `cfg`, its database and blobs in a temp dir.
+    pub async fn spawn_with(cfg: thrum_server::config::Config) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let db_path = dir.path().join("e2e.sqlite");
         // Keep blobs inside the temp dir so tests never write into the
         // source tree.
         let cfg = thrum_server::config::Config {
             blob_dir: dir.path().join("blobs").to_string_lossy().into_owned(),
-            ..thrum_server::config::Config::default()
+            ..cfg
         };
         let state =
             thrum_server::state::AppState::connect_database(&db_path.to_string_lossy(), cfg)

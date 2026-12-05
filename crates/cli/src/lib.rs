@@ -7,6 +7,7 @@ pub mod files;
 pub mod lock;
 pub mod session;
 pub mod store;
+pub mod tls;
 pub mod ws;
 
 #[cfg(test)]

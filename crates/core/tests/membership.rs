@@ -30,6 +30,13 @@ fn raw_key_package(identity: Vec<u8>) -> Vec<u8> {
         signature_key: signer.to_public_vec().into(),
     };
     KeyPackage::builder()
+        .leaf_node_capabilities(Capabilities::new(
+            None,
+            Some(&[CIPHERSUITE]),
+            None,
+            None,
+            None,
+        ))
         .build(CIPHERSUITE, &provider, &signer, credential_with_key)
         .unwrap()
         .key_package()

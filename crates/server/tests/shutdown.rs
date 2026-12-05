@@ -4,6 +4,8 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -34,7 +36,7 @@ async fn start(db: &std::path::Path, blobs: &std::path::Path) -> Running {
         .spawn()
         .expect("start server");
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
+    let client = common::http_client();
     for _ in 0..100 {
         if client.get(format!("{base}/healthz")).send().await.is_ok() {
             return Running { child, base };
@@ -73,7 +75,7 @@ async fn sigterm_stops_cleanly_and_the_database_file_is_complete() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("thrum.sqlite");
     let mut running = start(&db, &dir.path().join("blobs")).await;
-    let client = reqwest::Client::new();
+    let client = common::http_client();
     for name in ["alice", "bob", "carol"] {
         let response = client
             .post(format!("{}/v1/accounts", running.base))
@@ -112,7 +114,7 @@ async fn a_deleted_account_does_not_linger_in_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("thrum.sqlite");
     let mut running = start(&db, &dir.path().join("blobs")).await;
-    let client = reqwest::Client::new();
+    let client = common::http_client();
     // The name itself stays on purpose (deleted names are retired), so look
     // for the device label, which only the deleted device row held.
     let name = "zebulon";

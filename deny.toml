@@ -17,8 +17,10 @@ unmaintained = "all"
 ignore = [
     # crypto-bigint 0.5 (via p256 in OpenMLS's crypto provider): timing
     # variability in constant-time arithmetic. Thrum's ciphersuite uses
-    # X25519 and Ed25519 only, so P-256 never touches a secret; at most it
-    # verifies a signature on a received key package, which is public data.
+    # X-Wing (ML-KEM-768 with X25519) and Ed25519 only, so P-256 never
+    # touches a secret; at most it verifies a signature on a received key
+    # package, which is public data. The CLI's TLS offers P-256 as a
+    # fallback group, but through aws-lc-rs, not this crate.
     { id = "RUSTSEC-2026-0387", reason = "P-256 is never used with a secret key" },
     # libsqlite3-sys 0.30 (bundled SQLite before 3.54): a database file
     # opened with a crafted -wal of another page size returns uninitialized

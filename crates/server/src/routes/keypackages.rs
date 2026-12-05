@@ -2,10 +2,11 @@
 //!
 //! The server stores key packages and hands them out; a fetch consumes a
 //! one-time package, because MLS key packages are single-use. On upload it
-//! checks one thing inside: that the package is for the uploading device,
-//! and that it carries the signature key the device registered with its
-//! first package. Clients compare group leaves with that key, so a member
-//! cannot add a leaf of their own under someone else's device.
+//! checks inside: that the package is of Thrum's one ciphersuite (decision
+//! 0023), that it is for the uploading device, and that it carries the
+//! signature key the device registered with its first package. Clients
+//! compare group leaves with that key, so a member cannot add a leaf of
+//! their own under someone else's device.
 
 use axum::Json;
 use axum::body::Bytes;
@@ -21,8 +22,8 @@ use crate::auth;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// Upper bound on one stored key package. Real MLS key packages are a few
-/// hundred bytes; the limit only exists to stop abuse.
+/// Upper bound on one stored key package. A key package of Thrum's hybrid
+/// ciphersuite is under 3 KB; the limit only exists to stop abuse.
 pub const MAX_KEY_PACKAGE_BYTES: usize = 64 * 1024;
 
 /// Header that marks an upload as the device's last-resort key package.
@@ -125,16 +126,23 @@ pub async fn upload(
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
 
-/// Check that an uploaded key package is for the uploading device and
-/// carries its registered signature key, registering the key on the first
-/// upload.
+/// Check that an uploaded key package is of Thrum's ciphersuite, is for
+/// the uploading device and carries its registered signature key,
+/// registering the key on the first upload.
 async fn bind_signature_key(
     state: &AppState,
     authed: &auth::AuthedDevice,
     package: &[u8],
 ) -> Result<(), ApiError> {
-    let (identity, signature_key) = thrum_core::mls::key_package_binding(package)
-        .map_err(|_| ApiError::bad_request("invalid_key_package"))?;
+    let (identity, signature_key) =
+        thrum_core::mls::key_package_binding(package).map_err(|error| match error {
+            // Decision 0023: one ciphersuite, so nothing of another suite
+            // is ever handed out.
+            thrum_core::mls::MlsError::WrongCiphersuite(_) => {
+                ApiError::bad_request("unsupported_ciphersuite")
+            }
+            _ => ApiError::bad_request("invalid_key_package"),
+        })?;
     let expected_device = identity
         .split_once('#')
         .filter(|(username, device_id)| {

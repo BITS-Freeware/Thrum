@@ -18,8 +18,27 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use serde::{Deserialize, Serialize};
 use tls_codec::{DeserializeBytes as TlsDeserializeBytes, Serialize as TlsSerialize};
 
-/// The one ciphersuite every Thrum client speaks.
-pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+/// The one ciphersuite every Thrum client speaks (decision 0023): X-Wing
+/// key agreement, which combines ML-KEM-768 with X25519, so recorded
+/// traffic stays secret unless both are broken. AES-128-GCM, SHA-256 and
+/// Ed25519 signatures as before. Clients create, join and accept nothing
+/// else, and the server stores no key package of another suite.
+///
+/// The code point, `0x004F`, is provisional: it comes from the IETF draft
+/// `draft-ietf-mls-pq-ciphersuites`. Moving to the final one is issue #63.
+pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
+
+/// The leaf capabilities of every key package and group this device makes:
+/// only [`CIPHERSUITE`], so no leaf claims to speak a suite Thrum refuses.
+/// `extensions` lists the non-default extensions the leaf supports.
+fn capabilities(extensions: Option<&[ExtensionType]>) -> Capabilities {
+    Capabilities::new(None, Some(&[CIPHERSUITE]), extensions, None, None)
+}
+
+/// What a client writes into its saved state so a later version can tell
+/// which ciphersuite the state was made for. State without it, or with
+/// another value, predates the hybrid suite and is refused.
+const STATE_CIPHERSUITE: u16 = CIPHERSUITE as u16;
 
 /// Errors from the MLS layer.
 #[derive(Debug)]
@@ -38,6 +57,13 @@ pub enum MlsError {
     /// change may simply have been overtaken by a later one; the device can
     /// ask to be welcomed again (decision 0020).
     Refused(String),
+    /// A key package or welcome of a ciphersuite other than [`CIPHERSUITE`]
+    /// (its code point).
+    WrongCiphersuite(u16),
+    /// Saved device state from a Thrum version before the hybrid suite.
+    /// Nothing converts it (decision 0023): the device has to start over
+    /// with fresh state.
+    OldState,
 }
 
 impl std::fmt::Display for MlsError {
@@ -49,6 +75,17 @@ impl std::fmt::Display for MlsError {
             MlsError::BadIdentity => write!(f, "identity is not username#device-id"),
             MlsError::Io(error) => write!(f, "MLS state I/O: {error}"),
             MlsError::Refused(message) => write!(f, "MLS error: {message}"),
+            MlsError::WrongCiphersuite(code) => write!(
+                f,
+                "MLS ciphersuite 0x{code:04X} is not Thrum's (0x{:04X})",
+                STATE_CIPHERSUITE
+            ),
+            MlsError::OldState => write!(
+                f,
+                "this device's saved MLS state is from a Thrum version before \
+                 post-quantum key agreement and cannot be used; start over with \
+                 fresh device state"
+            ),
         }
     }
 }
@@ -94,6 +131,26 @@ fn guard_panics<T>(work: impl FnOnce() -> Result<T, MlsError>) -> Result<T, MlsE
     })
 }
 
+/// Parse and validate a serialized key package of [`CIPHERSUITE`]. Every
+/// key package Thrum reads, from the server or from a peer, goes through
+/// here, so one of another suite never reaches a group or the server's
+/// store.
+fn validate_key_package(
+    crypto: &impl openmls::prelude::OpenMlsCrypto,
+    package: &[u8],
+) -> Result<KeyPackage, MlsError> {
+    let key_package = guard_panics(|| {
+        KeyPackageIn::tls_deserialize_exact_bytes(package)
+            .map_err(other)?
+            .validate(crypto, ProtocolVersion::Mls10)
+            .map_err(other)
+    })?;
+    if key_package.ciphersuite() != CIPHERSUITE {
+        return Err(MlsError::WrongCiphersuite(key_package.ciphersuite() as u16));
+    }
+    Ok(key_package)
+}
+
 /// Whether `storage` holds the bundle (private keys included) of the key
 /// package `hash_ref` names. The bound brings the storage methods into
 /// scope without a direct dependency on `openmls_traits`.
@@ -130,14 +187,12 @@ fn leaf_of(credential: &Credential, signature_key: &[u8]) -> Leaf {
 /// Validate a serialized key package without any device state and return
 /// the identity it claims and its signature key. The server uses this to
 /// bind each device to one signature key.
+///
+/// A package of any ciphersuite but [`CIPHERSUITE`] is refused with
+/// [`MlsError::WrongCiphersuite`], so the server never hands one out.
 pub fn key_package_binding(package: &[u8]) -> Result<(String, Vec<u8>), MlsError> {
     let provider = OpenMlsRustCrypto::default();
-    let key_package = guard_panics(|| {
-        KeyPackageIn::tls_deserialize_exact_bytes(package)
-            .map_err(other)?
-            .validate(provider.crypto(), ProtocolVersion::Mls10)
-            .map_err(other)
-    })?;
+    let key_package = validate_key_package(provider.crypto(), package)?;
     let leaf = key_package.leaf_node();
     let identity = member_identity(leaf.credential())?;
     Ok((identity, leaf.signature_key().as_slice().to_vec()))
@@ -221,6 +276,10 @@ struct StoredStorage {
 /// What [`DeviceCrypto::to_json`] writes and [`DeviceCrypto::from_json`] reads.
 #[derive(Serialize, Deserialize)]
 struct Stored {
+    /// The ciphersuite the state was made for ([`STATE_CIPHERSUITE`]).
+    /// State written before the hybrid suite has none.
+    #[serde(default)]
+    ciphersuite: Option<u16>,
     identity: StoredIdentity,
     storage: StoredStorage,
 }
@@ -281,6 +340,7 @@ impl DeviceCrypto {
                 .insert(base64_encode(key), base64_encode(value));
         }
         serde_json::to_string(&Stored {
+            ciphersuite: Some(STATE_CIPHERSUITE),
             identity: StoredIdentity {
                 identity: self.identity.clone(),
                 signer: self.signer.clone(),
@@ -292,8 +352,15 @@ impl DeviceCrypto {
     }
 
     /// Reconstruct a device from [`DeviceCrypto::to_json`] output.
+    ///
+    /// State saved by a Thrum version before the hybrid suite fails with
+    /// [`MlsError::OldState`]: its key packages and groups are classical,
+    /// and nothing converts them (decision 0023).
     pub fn from_json(json: &str) -> Result<Self, MlsError> {
         let stored: Stored = serde_json::from_str(json).map_err(other)?;
+        if stored.ciphersuite != Some(STATE_CIPHERSUITE) {
+            return Err(MlsError::OldState);
+        }
         let provider = OpenMlsRustCrypto::default();
         {
             let mut values = provider.storage().values.write().unwrap();
@@ -323,38 +390,19 @@ impl DeviceCrypto {
         write_private(&dir.join("state.json"), self.to_json()?.as_bytes())
     }
 
-    /// Load the key store and identity from a directory. Reads the single
-    /// `state.json`; older state directories with `identity.json` and
-    /// `storage.json` still load.
+    /// Load the key store and identity from a directory's `state.json`.
+    /// A directory in the older two-file layout (`identity.json` and
+    /// `storage.json`) is from before the hybrid suite and fails with
+    /// [`MlsError::OldState`], as does an old `state.json`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load(dir: &Path) -> Result<Self, MlsError> {
         let state_path = dir.join("state.json");
-        if state_path.exists() {
-            let json = read_private(&state_path)?;
-            let text =
-                String::from_utf8(json).map_err(|_| MlsError::Other("bad state json".into()))?;
-            return Self::from_json(&text);
+        if !state_path.exists() && dir.join("identity.json").exists() {
+            return Err(MlsError::OldState);
         }
-        // Legacy layout: two separate files.
-        let identity: StoredIdentity =
-            serde_json::from_slice(&read_private(&dir.join("identity.json"))?).map_err(other)?;
-        let storage: StoredStorage =
-            serde_json::from_slice(&read_private(&dir.join("storage.json"))?).map_err(other)?;
-        let provider = OpenMlsRustCrypto::default();
-        {
-            let mut values = provider.storage().values.write().unwrap();
-            for (key, value) in storage.values {
-                let key = base64_decode(&key).map_err(other)?;
-                let value = base64_decode(&value).map_err(other)?;
-                values.insert(key, value);
-            }
-        }
-        Ok(Self {
-            provider,
-            signer: identity.signer,
-            credential_with_key: identity.credential_with_key,
-            identity: identity.identity,
-        })
+        let json = read_private(&state_path)?;
+        let text = String::from_utf8(json).map_err(|_| MlsError::Other("bad state json".into()))?;
+        Self::from_json(&text)
     }
 
     /// Validate a fetched key package and return the credential identity it
@@ -362,12 +410,7 @@ impl DeviceCrypto {
     /// they meant to add before using the package, so a malicious server
     /// cannot steer a commit toward a device it controls.
     pub fn key_package_identity(&self, package: &[u8]) -> Result<String, MlsError> {
-        let key_package = guard_panics(|| {
-            KeyPackageIn::tls_deserialize_exact_bytes(package)
-                .map_err(other)?
-                .validate(self.provider.crypto(), ProtocolVersion::Mls10)
-                .map_err(other)
-        })?;
+        let key_package = validate_key_package(self.provider.crypto(), package)?;
         let credential = key_package.leaf_node().credential();
         member_identity(credential)
     }
@@ -376,12 +419,7 @@ impl DeviceCrypto {
     /// its signature key, so the caller can compare both with the server's
     /// roster before adding it.
     pub fn key_package_leaf(&self, package: &[u8]) -> Result<Leaf, MlsError> {
-        let key_package = guard_panics(|| {
-            KeyPackageIn::tls_deserialize_exact_bytes(package)
-                .map_err(other)?
-                .validate(self.provider.crypto(), ProtocolVersion::Mls10)
-                .map_err(other)
-        })?;
+        let key_package = validate_key_package(self.provider.crypto(), package)?;
         let leaf = key_package.leaf_node();
         Ok(leaf_of(leaf.credential(), leaf.signature_key().as_slice()))
     }
@@ -424,13 +462,8 @@ impl DeviceCrypto {
     /// valid key package are not held. Only a failure to read the key store
     /// is an error, so a caller never withdraws a package it might hold.
     pub fn holds_key_package(&self, package: &[u8]) -> Result<bool, MlsError> {
-        let hash_ref = guard_panics(|| {
-            let key_package = KeyPackageIn::tls_deserialize_exact_bytes(package)
-                .map_err(other)?
-                .validate(self.provider.crypto(), ProtocolVersion::Mls10)
-                .map_err(other)?;
-            key_package.hash_ref(self.provider.crypto()).map_err(other)
-        });
+        let hash_ref = validate_key_package(self.provider.crypto(), package)
+            .and_then(|key_package| key_package.hash_ref(self.provider.crypto()).map_err(other));
         match hash_ref {
             Ok(hash_ref) => stored_key_package(self.provider.storage(), &hash_ref),
             Err(_) => Ok(false),
@@ -456,13 +489,9 @@ impl DeviceCrypto {
             // this package is rejected.
             builder = builder
                 .mark_as_last_resort()
-                .leaf_node_capabilities(Capabilities::new(
-                    None,
-                    None,
-                    Some(&[ExtensionType::LastResort]),
-                    None,
-                    None,
-                ));
+                .leaf_node_capabilities(capabilities(Some(&[ExtensionType::LastResort])));
+        } else {
+            builder = builder.leaf_node_capabilities(capabilities(None));
         }
         let bundle = builder
             .build(
@@ -514,17 +543,7 @@ impl DeviceCrypto {
         conversation_id: &str,
         key_packages: &[Vec<u8>],
     ) -> Result<(Vec<u8>, Option<Vec<u8>>), MlsError> {
-        let packages: Vec<KeyPackage> = key_packages
-            .iter()
-            .map(|bytes| {
-                guard_panics(|| {
-                    KeyPackageIn::tls_deserialize_exact_bytes(bytes)
-                        .map_err(other)?
-                        .validate(self.provider.crypto(), ProtocolVersion::Mls10)
-                        .map_err(other)
-                })
-            })
-            .collect::<Result<_, _>>()?;
+        let packages = self.validated_packages(key_packages)?;
         let mut group = self.group_mut(conversation_id)?;
         let (commit, welcome, _) = group
             .add_members(&self.provider, &self.signer, &packages)
@@ -710,14 +729,7 @@ impl DeviceCrypto {
     fn validated_packages(&self, key_packages: &[Vec<u8>]) -> Result<Vec<KeyPackage>, MlsError> {
         key_packages
             .iter()
-            .map(|bytes| {
-                guard_panics(|| {
-                    KeyPackageIn::tls_deserialize_exact_bytes(bytes)
-                        .map_err(other)?
-                        .validate(self.provider.crypto(), ProtocolVersion::Mls10)
-                        .map_err(other)
-                })
-            })
+            .map(|bytes| validate_key_package(self.provider.crypto(), bytes))
             .collect()
     }
 
@@ -981,6 +993,9 @@ impl DeviceCrypto {
         server_epoch: Option<u64>,
     ) -> Result<String, MlsError> {
         let welcome = Welcome::tls_deserialize_exact_bytes(welcome_bytes).map_err(other)?;
+        if welcome.ciphersuite() != CIPHERSUITE {
+            return Err(MlsError::WrongCiphersuite(welcome.ciphersuite() as u16));
+        }
         let processed = ProcessedWelcome::new_from_welcome(&self.provider, &join_config(), welcome)
             .map_err(other)?;
         let group_id =
@@ -1032,6 +1047,13 @@ impl DeviceCrypto {
             .members()
             .map(|member| leaf_of(&member.credential, &member.signature_key).identity)
             .collect())
+    }
+
+    /// The code point of the group's ciphersuite. Every group a Thrum
+    /// client creates or joins is of [`CIPHERSUITE`]; this lets tests and
+    /// checkers see that.
+    pub fn group_ciphersuite(&self, conversation_id: &str) -> Result<u16, MlsError> {
+        Ok(self.group_mut(conversation_id)?.ciphersuite() as u16)
     }
 
     /// The group's current epoch. Members that have applied the same
@@ -1123,6 +1145,7 @@ fn create_config() -> MlsGroupCreateConfig {
     MlsGroupCreateConfig::builder()
         .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .ciphersuite(CIPHERSUITE)
+        .capabilities(capabilities(None))
         .use_ratchet_tree_extension(true)
         .max_past_epochs(MAX_PAST_EPOCHS)
         .build()

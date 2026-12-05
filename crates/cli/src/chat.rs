@@ -10,7 +10,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use thrum_core::attachment::{FileKey, KEY_LEN, NONCE_LEN};
-use thrum_core::envelope::{AppMessage, Envelope, decode_envelope, encode_envelope};
+use thrum_core::envelope::{
+    AppMessage, Envelope, Kind, MESSAGE_MAX_BYTES, Outgoing, decode_envelope,
+};
 use thrum_core::membership::ServerRoster;
 use thrum_core::mls::{DeviceCrypto, Incoming, split_identity};
 use thrum_core::roster::{RosterAction, departed_members, plan_rejoins, plan_roster};
@@ -79,6 +81,10 @@ pub struct Chat {
 /// stopping every connection at the same place.
 pub const EARLY_TRIES: u32 = 3;
 
+/// How many times a blob that holds MLS bytes is downloaded before a copy
+/// that does not match its digest counts as never sent.
+const BLOB_TRIES: u32 = 3;
+
 /// The start of the error `interpret` returns for a message from a later
 /// epoch than its group, which is left queued for the next connection.
 pub const EARLY: &str = "message not applied yet: it is from a later epoch";
@@ -98,8 +104,20 @@ impl Chat {
     pub fn open(client: Client, session: Session, state_file: &Path) -> Result<Self, String> {
         let lock = DeviceLock::acquire(state_file, crate::lock::WAIT)?;
         let mls_dir = state_file_mls_dir(state_file);
-        let crypto = if mls_dir.join("state.json").exists() {
-            let crypto = DeviceCrypto::load(&mls_dir).map_err(|error| error.to_string())?;
+        // The two-file layout of early versions counts as saved state too,
+        // so it is refused rather than silently replaced by new keys.
+        let saved = mls_dir.join("state.json").exists() || mls_dir.join("identity.json").exists();
+        let crypto = if saved {
+            let crypto = DeviceCrypto::load(&mls_dir).map_err(|error| match error {
+                // Decision 0023: state from before the hybrid suite is not
+                // converted. Say exactly what to remove.
+                thrum_core::mls::MlsError::OldState => format!(
+                    "{error}. Remove {} and {}, then log in again",
+                    state_file.display(),
+                    mls_dir.display()
+                ),
+                error => error.to_string(),
+            })?;
             let expected = format!("{}#{}", session.username, session.device_id);
             if crypto.identity() != expected {
                 // Keys that do not belong to this session's device would
@@ -732,18 +750,20 @@ impl Chat {
         pending: &thrum_core::mls::PendingCommit,
     ) -> Result<bool, String> {
         self.persist()?;
-        let payload = encode_envelope(&Envelope::mls(&pending.commit));
         let mut last_error = String::new();
         for _ in 0..3 {
             match self
-                .client
-                .send_commit(
-                    &self.session.token,
-                    conversation_id,
-                    &payload,
-                    pending.epoch,
-                    &pending.rejoined,
-                )
+                .send_mls(Kind::Mls, &pending.commit, async |payload| {
+                    self.client
+                        .send_commit(
+                            &self.session.token,
+                            conversation_id,
+                            payload,
+                            pending.epoch,
+                            &pending.rejoined,
+                        )
+                        .await
+                })
                 .await
             {
                 Ok(Some(_)) => {
@@ -777,6 +797,77 @@ impl Chat {
         Err(last_error)
     }
 
+    /// Send MLS bytes with `send`, which posts one relay payload. The bytes
+    /// ride in the envelope when it fits in the relay's message limit, and
+    /// go to the blob store first otherwise (decision 0023). A server whose
+    /// limit is lower than the default answers `413`, and the same bytes go
+    /// as a blob.
+    async fn send_mls<T>(
+        &self,
+        kind: Kind,
+        bytes: &[u8],
+        mut send: impl AsyncFnMut(&[u8]) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let outgoing = Outgoing::new(kind, bytes, MESSAGE_MAX_BYTES);
+        match self.send_outgoing(&outgoing, &mut send).await {
+            Err(error) if outgoing.blob.is_none() && error.ends_with(" 413: message_too_large") => {
+                self.send_outgoing(&Outgoing::as_blob(kind, bytes), &mut send)
+                    .await
+            }
+            result => result,
+        }
+    }
+
+    async fn send_outgoing<T>(
+        &self,
+        outgoing: &Outgoing,
+        send: &mut impl AsyncFnMut(&[u8]) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if let Some((blob, bytes)) = &outgoing.blob {
+            match self
+                .client
+                .upload_blob(&self.session.token, &blob.id, bytes)
+                .await
+            {
+                Ok(()) => {}
+                // The id is the digest of the bytes, so the blob is there
+                // already: an earlier try stored it and its answer was lost.
+                Err(error) if error.ends_with(" 409: blob_exists") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        send(&outgoing.payload).await
+    }
+
+    /// The MLS bytes an envelope carries, fetched from the blob store when
+    /// they are not inline. `Ok(None)` when there are none to process: the
+    /// envelope is malformed, its blob is gone, or every download differs
+    /// from the digest the sender put in the envelope. A download is tried
+    /// a few times, since one can be damaged on the way, but not forever:
+    /// a sender could name a digest that no blob matches. `Err` when the
+    /// blob store cannot be reached, so the payload stays queued.
+    async fn envelope_bytes(&self, envelope: &Envelope) -> Result<Option<Vec<u8>>, String> {
+        let Some(blob) = envelope.blob() else {
+            return Ok(envelope.data());
+        };
+        if !blob.has_valid_id() {
+            return Ok(None);
+        }
+        for _ in 0..BLOB_TRIES {
+            match self.client.fetch_blob(&self.session.token, &blob.id).await {
+                Ok(Some(bytes)) if blob.matches(&bytes) => return Ok(Some(bytes)),
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    crate::errln!("message not applied: the blob that held it is gone");
+                    return Ok(None);
+                }
+                Err(error) => return Err(format!("message not applied yet: {error}")),
+            }
+        }
+        crate::errln!("message not applied: its blob does not match the digest it was sent with");
+        Ok(None)
+    }
+
     /// Settle what an earlier change left behind: resend a commit still
     /// pending, and send the welcome of a commit the server took.
     async fn settle_pending(&self, conversation_id: &str) -> Result<(), String> {
@@ -793,10 +884,12 @@ impl Chat {
     /// Send the welcome of a confirmed commit, if one is waiting.
     async fn send_unsent_welcome(&self, conversation_id: &str) -> Result<(), String> {
         if let Some(welcome) = self.crypto.unsent_welcome(conversation_id) {
-            let payload = encode_envelope(&Envelope::welcome(&welcome));
-            self.client
-                .send_message(&self.session.token, conversation_id, &payload)
-                .await?;
+            self.send_mls(Kind::Welcome, &welcome, async |payload| {
+                self.client
+                    .send_message(&self.session.token, conversation_id, payload)
+                    .await
+            })
+            .await?;
             self.crypto.welcome_sent(conversation_id);
             self.persist()?;
         }
@@ -886,10 +979,12 @@ impl Chat {
             .encrypt(conversation_id, &app_bytes)
             .map_err(|error| error.to_string())?;
         self.persist()?;
-        let payload = encode_envelope(&Envelope::mls(&wire));
         let id = self
-            .client
-            .send_message(&self.session.token, conversation_id, &payload)
+            .send_mls(Kind::Mls, &wire, async |payload| {
+                self.client
+                    .send_message(&self.session.token, conversation_id, payload)
+                    .await
+            })
             .await?;
         // Remember what this device said, so `edit` and `delete` work at
         // once and read receipts skip own messages.
@@ -1161,7 +1256,7 @@ impl Chat {
         let Some(envelope) = decode_envelope(payload) else {
             return Ok(None);
         };
-        let Some(data) = envelope.data() else {
+        let Some(data) = self.envelope_bytes(&envelope).await? else {
             return Ok(None);
         };
         match envelope {

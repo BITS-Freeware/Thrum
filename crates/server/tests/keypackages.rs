@@ -501,3 +501,66 @@ async fn a_key_package_uploaded_twice_is_handed_out_once() {
     assert_eq!(late["error"], "key_package_already_used");
     assert_eq!(fetch().await.status(), 404, "still handed out once");
 }
+
+/// Decision 0023: the server stores no key package of a ciphersuite other
+/// than Thrum's hybrid one, so it never has a classical one to hand out,
+/// whoever uploads it.
+#[tokio::test]
+async fn a_key_package_of_another_ciphersuite_is_refused() {
+    use openmls::prelude::tls_codec::Serialize as _;
+    use openmls::prelude::*;
+    use openmls_basic_credential::SignatureKeyPair;
+    use openmls_rust_crypto::OpenMlsRustCrypto;
+
+    let app = TestApp::spawn().await;
+    register(&app, "alice", "correct horse battery").await;
+    let alice = login(&app, "alice", "correct horse battery", "laptop").await;
+    let token = alice["token"].as_str().expect("token");
+    let device_id = alice["device_id"].as_str().expect("device id");
+
+    // A well-formed, correctly signed package for alice's own device, of
+    // the classical suite Thrum used before.
+    let classical = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+    let provider = OpenMlsRustCrypto::default();
+    let signer = SignatureKeyPair::new(classical.signature_algorithm()).unwrap();
+    let credential = CredentialWithKey {
+        credential: BasicCredential::new(format!("alice#{device_id}").into_bytes()).into(),
+        signature_key: signer.to_public_vec().into(),
+    };
+    let package = KeyPackage::builder()
+        .build(classical, &provider, &signer, credential)
+        .unwrap()
+        .key_package()
+        .tls_serialize_detached()
+        .unwrap();
+
+    for last_resort in [false, true] {
+        let mut request = app
+            .client
+            .post(app.url("/v1/key-packages"))
+            .bearer_auth(token)
+            .body(package.clone());
+        if last_resort {
+            request = request.header("x-thrum-key-package-role", "last-resort");
+        }
+        let response = request.send().await.expect("upload");
+        assert_eq!(response.status(), 400);
+        let body: serde_json::Value = response.json().await.expect("json");
+        assert_eq!(body["error"], "unsupported_ciphersuite");
+    }
+
+    // Nothing was stored, and the refused package bound no signature key:
+    // alice's hybrid packages are taken afterwards.
+    let response = app.get("/v1/key-packages/count", Some(token)).await;
+    let body: serde_json::Value = response.json().await.expect("json");
+    assert_eq!(body["count"], 0);
+    let response = app
+        .client
+        .post(app.url("/v1/key-packages"))
+        .bearer_auth(token)
+        .body(key_package(&alice))
+        .send()
+        .await
+        .expect("upload");
+    assert_eq!(response.status(), 201);
+}

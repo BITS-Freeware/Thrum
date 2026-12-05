@@ -211,7 +211,13 @@ test("messages that can never be read are dropped, not replayed", async ({
       data: { members: ["dave"], name: "junk" },
     })
   ).json();
-  for (const body of ["not an envelope", '{"kind":"mls","data":"%%%"}']) {
+  const junk = [
+    "not an envelope",
+    '{"kind":"mls","data":"%%%"}',
+    // A blob id no server could have issued never goes into a request.
+    '{"kind":"welcome","blob":{"id":"../../v1/account","size":1,"sha256":"00"}}',
+  ];
+  for (const body of junk) {
     const sent = await request.post(`/v1/conversations/${conversation.id}/messages`, {
       headers,
       data: Buffer.from(body),
@@ -219,7 +225,18 @@ test("messages that can never be read are dropped, not replayed", async ({
     expect(sent.status()).toBe(201);
   }
   const dropped = () => warnings.filter((w) => w.includes("undecodable")).length;
-  await expect.poll(dropped).toBe(2);
+  await expect.poll(dropped).toBe(3);
+
+  // A well-formed envelope naming a blob that does not exist is dropped
+  // too, once the server says the blob is gone.
+  const missing = await request.post(`/v1/conversations/${conversation.id}/messages`, {
+    headers,
+    data: Buffer.from(
+      `{"kind":"mls","blob":{"id":"${"ab".repeat(16)}","size":1,"sha256":"${"00".repeat(32)}"}}`,
+    ),
+  });
+  expect(missing.status()).toBe(201);
+  await expect.poll(() => warnings.filter((w) => w.includes("is gone")).length).toBe(1);
 
   // Connecting again offers nothing: both were acknowledged.
   warnings.length = 0;
@@ -227,7 +244,9 @@ test("messages that can never be read are dropped, not replayed", async ({
   await expect(page.getByRole("heading", { name: "Chats" })).toBeVisible();
   await page.waitForTimeout(2_000);
   expect(
-    warnings.filter((w) => w.includes("undecodable") || w.includes("before its group")),
+    warnings.filter(
+      (w) => w.includes("undecodable") || w.includes("before its group") || w.includes("is gone"),
+    ),
   ).toEqual([]);
   await context.close();
 });
@@ -352,3 +371,45 @@ test("an add whose commit does not get through splits nobody off the group", asy
   for (const context of contexts) await context.close();
 });
 
+
+test("a device saved before post-quantum key agreement asks to start over", async ({
+  browser,
+}) => {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await register(page, "olivia");
+
+  // Make the saved device look like one from before the switch: state
+  // then carried no ciphersuite.
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open("thrum");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const tx = open.result.transaction("keys", "readwrite");
+          const store = tx.objectStore("keys");
+          const get = store.get("olivia");
+          get.onsuccess = () => {
+            const state = JSON.parse(get.result as string);
+            delete state.ciphersuite;
+            store.put(JSON.stringify(state), "olivia");
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        };
+      }),
+  );
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "This browser's Thrum data is from an older version" }),
+  ).toBeVisible();
+  await expect(page.getByText("before post-quantum key agreement")).toBeVisible();
+
+  await page.getByRole("button", { name: "Start over" }).click();
+  await expect(page.getByRole("button", { name: "Create an account" })).toBeVisible();
+  // Nothing old is left to refuse on the next visit.
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Create an account" })).toBeVisible();
+  await context.close();
+});

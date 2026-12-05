@@ -41,7 +41,10 @@ impl Client {
     pub fn new(base: String) -> Self {
         Self {
             base,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .use_preconfigured_tls((*crate::tls::config()).clone())
+                .build()
+                .expect("the HTTP client builds with the CLI's TLS configuration"),
         }
     }
 
