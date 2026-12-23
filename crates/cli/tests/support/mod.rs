@@ -18,6 +18,15 @@ impl Server {
 
     /// A server with `cfg`, its database and blobs in a temp dir.
     pub async fn spawn_with(cfg: thrum_server::config::Config) -> Self {
+        Self::spawn_layered(cfg, |router| router).await
+    }
+
+    /// A server whose router goes through `wrap` first, so a test can hold
+    /// or watch requests on their way in.
+    pub async fn spawn_layered(
+        cfg: thrum_server::config::Config,
+        wrap: impl FnOnce(axum::Router) -> axum::Router,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let db_path = dir.path().join("e2e.sqlite");
         // Keep blobs inside the temp dir so tests never write into the
@@ -34,10 +43,14 @@ impl Server {
             .await
             .expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
+        let router = thrum_server::with_security_headers(wrap(thrum_server::build_router(state)));
         tokio::spawn(async move {
-            thrum_server::serve(state, listener)
-                .await
-                .expect("server stopped unexpectedly");
+            axum::serve(
+                axum::serve::ListenerExt::tap_io(listener, thrum_server::no_delay),
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .expect("server stopped unexpectedly");
         });
         Self {
             base: format!("http://{addr}"),

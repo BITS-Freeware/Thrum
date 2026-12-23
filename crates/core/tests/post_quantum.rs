@@ -141,7 +141,7 @@ fn a_classical_key_package_is_refused_everywhere() {
         Err(MlsError::WrongCiphersuite(0x0001))
     ));
     assert!(matches!(
-        alice.stage_add_members("conv", std::slice::from_ref(&package)),
+        alice.stage_add_members("conv", std::slice::from_ref(&package), &[]),
         Err(MlsError::WrongCiphersuite(0x0001))
     ));
     assert!(!alice.holds_key_package(&package).unwrap());

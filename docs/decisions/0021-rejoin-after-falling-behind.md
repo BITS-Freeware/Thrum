@@ -1,7 +1,9 @@
 # Decision 0021: A device whose group falls behind the server asks to be welcomed again
 
 Date: 2026-11-28
-Status: accepted
+Status: accepted. Decision 0024 replaces the last two consequences: a send
+now checks too, in both clients, because the server refuses a message from
+an epoch a commit took.
 
 ## Context
 

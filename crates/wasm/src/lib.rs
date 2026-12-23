@@ -153,16 +153,18 @@ impl DeviceState {
     /// Stage an add commit from serialized key packages; the group stays in
     /// its epoch until [`DeviceState::confirm_commit`] once the server took
     /// the commit (decision 0018). Returns a pending commit, as
-    /// [`DeviceState::pending_commit`] does.
+    /// [`DeviceState::pending_commit`] does. `rejoins` are the device ids
+    /// with an open request to be welcomed again (decision 0020).
     pub fn stage_add_members(
         &self,
         conversation_id: &str,
         key_packages: Vec<Uint8Array>,
+        rejoins: Vec<String>,
     ) -> Result<JsValue, JsValue> {
         let packages: Vec<Vec<u8>> = key_packages.iter().map(|p| bytes(p.clone())).collect();
         let pending = self
             .inner
-            .stage_add_members(conversation_id, &packages)
+            .stage_add_members(conversation_id, &packages, &rejoins)
             .map_err(js_error)?;
         pending_object(&pending)
     }
@@ -382,6 +384,12 @@ pub fn departed_members(
         array.push(&identity.into());
     }
     array
+}
+
+/// The most devices one commit may say it welcomes back.
+#[wasm_bindgen]
+pub fn max_rejoined() -> usize {
+    core::roster::MAX_REJOINED
 }
 
 /// Identities of devices of `username` that asked to be welcomed again and

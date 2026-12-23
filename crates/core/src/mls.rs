@@ -589,12 +589,28 @@ impl DeviceCrypto {
     /// only after the confirmation, so that nobody joins a group state the
     /// server did not take. A pending commit from an earlier attempt is
     /// dropped first.
+    ///
+    /// `rejoins` are the device ids with an open request to be welcomed
+    /// again. An added device may be one of them: it dropped a group the
+    /// others had already removed it from. The commit answers its request,
+    /// so the next member to sync does not replace the leaf it just got.
     pub fn stage_add_members(
         &self,
         conversation_id: &str,
         key_packages: &[Vec<u8>],
+        rejoins: &[String],
     ) -> Result<PendingCommit, MlsError> {
         let packages = self.validated_packages(key_packages)?;
+        let rejoined = packages
+            .iter()
+            .filter_map(|package| {
+                let leaf = package.leaf_node();
+                let identity = leaf_of(leaf.credential(), leaf.signature_key().as_slice()).identity;
+                split_identity(&identity).map(|(_, device_id)| device_id.to_string())
+            })
+            .filter(|device_id| rejoins.contains(device_id))
+            .take(crate::roster::MAX_REJOINED)
+            .collect();
         let mut group = self.group_mut(conversation_id)?;
         group
             .clear_pending_commit(self.provider.storage())
@@ -615,7 +631,7 @@ impl DeviceCrypto {
             epoch,
             commit: commit.tls_serialize_detached().map_err(other)?,
             welcome,
-            rejoined: Vec::new(),
+            rejoined,
         };
         self.store_pending(conversation_id, Some(&pending))?;
         Ok(pending)
@@ -1380,7 +1396,7 @@ mod tests {
         let before = alice.group_epoch(&conversation).unwrap();
 
         let pending = alice
-            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()])
+            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()], &[])
             .expect("stage");
         assert_eq!(pending.epoch, before);
         assert_eq!(
@@ -1462,7 +1478,7 @@ mod tests {
         let (_, conversation) = setup_two(&alice, &bob);
         let conversation = String::from_utf8(conversation).unwrap();
         let pending = alice
-            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()])
+            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()], &[])
             .expect("stage");
         let welcome = pending.welcome.expect("welcome");
         // bob left the server's roster before carol read her welcome.
@@ -1485,7 +1501,7 @@ mod tests {
 
         // alice adds carol and then speaks in the new epoch.
         let pending = alice
-            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()])
+            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()], &[])
             .expect("stage");
         alice
             .process_incoming(&conversation, &pending.commit, &roster)
@@ -1523,10 +1539,10 @@ mod tests {
 
         // Both commit in the same epoch; the server takes bob's.
         let mine = alice
-            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()])
+            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()], &[])
             .unwrap();
         let theirs = bob
-            .stage_add_members(&conversation, &[dee.new_key_package().unwrap()])
+            .stage_add_members(&conversation, &[dee.new_key_package().unwrap()], &[])
             .unwrap();
         assert_eq!(mine.epoch, theirs.epoch);
         bob.confirm_commit(&conversation).unwrap();
@@ -1554,7 +1570,7 @@ mod tests {
 
         // Discarding works too, and leaves the epoch alone.
         let again = alice
-            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()])
+            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()], &[])
             .unwrap();
         assert_eq!(again.epoch, before + 1);
         alice.discard_commit(&conversation).unwrap();

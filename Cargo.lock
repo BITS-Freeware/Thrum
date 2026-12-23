@@ -3914,6 +3914,7 @@ dependencies = [
 name = "thrum-cli"
 version = "0.2.2"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "clap",
  "futures-util",

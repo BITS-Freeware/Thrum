@@ -580,7 +580,6 @@ impl Client {
         Self::checked(response).await.map(|_| ())
     }
 
-    /// Send an opaque payload to a conversation; returns the message id.
     /// Send an MLS commit built in `epoch`. The server takes one commit per
     /// epoch: `Ok(Some(id))` when it took this one (or had taken it before,
     /// for a retry), `Ok(None)` when another commit took the epoch first.
@@ -599,6 +598,33 @@ impl Client {
             url.query_pairs_mut()
                 .append_pair("rejoined", &rejoined.join(","));
         }
+        self.send_ordered(token, url, payload).await
+    }
+
+    /// Send an application message encrypted in `epoch`: `Ok(Some(id))` when
+    /// the server took it, `Ok(None)` when a commit already took that epoch
+    /// (decision 0024).
+    pub async fn send_in_epoch(
+        &self,
+        token: &str,
+        conversation_id: &str,
+        payload: &[u8],
+        epoch: u64,
+    ) -> Result<Option<String>, String> {
+        let mut url = self.endpoint(&["v1", "conversations", conversation_id, "messages"])?;
+        url.query_pairs_mut()
+            .append_pair("epoch", &epoch.to_string());
+        self.send_ordered(token, url, payload).await
+    }
+
+    /// Send a payload the server orders by epoch; `Ok(None)` when it answers
+    /// `409 stale_epoch`.
+    async fn send_ordered(
+        &self,
+        token: &str,
+        url: reqwest::Url,
+        payload: &[u8],
+    ) -> Result<Option<String>, String> {
         let response = self
             .http
             .post(url)
@@ -622,6 +648,8 @@ impl Client {
             .ok_or_else(|| "server sent no message id".to_string())
     }
 
+    /// Send an opaque payload that has no epoch of its own (a welcome) to a
+    /// conversation; returns the message id.
     pub async fn send_message(
         &self,
         token: &str,

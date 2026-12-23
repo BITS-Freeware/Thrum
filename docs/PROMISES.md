@@ -340,6 +340,19 @@ is withdrawn, the entry stays with the reason.
 - **Could break under**: a crash between storing and fan-out; an ack for a
   message the device never processed; reconnect during catch-up.
 
+### P41. A message is taken only in the group's current epoch
+
+- **Source**: decision 0024.
+- **Checked by**: `thrum-server`
+  `commit_order::a_message_from_an_epoch_a_commit_took_is_refused`, on both
+  databases; `thrum-cli`
+  `send_epoch::a_member_added_back_does_not_send_into_the_group_it_was_removed_from`
+  and `a_message_overtaken_by_a_commit_is_encrypted_again`; the web e2e
+  tests of the same two cases.
+- **Could break under**: a client that leaves the epoch out; a server
+  restored from an old backup, whose epoch is behind its members' groups; a
+  group that changes faster than a device can catch up.
+
 ### P27. Undelivered messages are deleted after seven days, and delivered messages are not kept
 
 - **Source**: docs/self-hosting.md:122-124; `crates/server/src/messages.rs`

@@ -51,6 +51,26 @@ pub async fn create_conversation(
     Ok(conversation_id)
 }
 
+/// What the sender says an MLS payload is, with the epoch its group was in
+/// when it built it. A payload sent without one (a welcome) is not ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MlsEpoch {
+    /// A commit, which ends its epoch.
+    Commit(u64),
+    /// An application message, which belongs to its epoch.
+    Message(u64),
+}
+
+/// Refuse `epoch` when a commit already took it: `expected` is the epoch
+/// after the last commit the server took, or `None` before the first.
+fn check_epoch(epoch: u64, expected: Option<i64>) -> Result<i64, ApiError> {
+    let epoch = i64::try_from(epoch).map_err(|_| ApiError::bad_request("bad_epoch"))?;
+    if expected.is_some_and(|expected| epoch < expected) {
+        return Err(ApiError::conflict("stale_epoch"));
+    }
+    Ok(epoch)
+}
+
 /// Store an opaque message and fan delivery rows out to every live device
 /// of every member except the sending device (a commit goes to the
 /// sending device as well).
@@ -60,8 +80,9 @@ pub async fn create_conversation(
 /// The check runs under a lock on the sender's account row, so parallel
 /// sends cannot pass it together.
 ///
-/// `commit_epoch` is set when the payload is an MLS commit, to the epoch
-/// the sender's group was in when it built the commit. The server takes one
+/// `epoch` is set when the payload is MLS bytes the server orders: a commit
+/// or an application message, with the epoch the sender's group was in when
+/// it built them. The server takes one
 /// commit per epoch: a commit for an epoch some earlier commit already
 /// advanced past is refused with `409 stale_epoch`, so two devices that
 /// commit at once cannot both be relayed and split the group. A commit for
@@ -69,6 +90,11 @@ pub async fn create_conversation(
 /// without an epoch (older clients) advance the group unseen. A retry of the
 /// last commit taken, byte for byte, gets that commit's id again and is not
 /// queued twice, so a sender whose reply was lost can learn it went through.
+///
+/// An application message for an epoch a commit already took is refused the
+/// same way (decision 0024): its sender has not applied that commit, so it
+/// may be encrypting to a device the commit removed, or in a group nobody
+/// else is in any more. The sender catches up and encrypts it again.
 ///
 /// `rejoined` lists devices a commit welcomes back after they asked to
 /// rejoin (decision 0020); taking the commit clears their requests, so the
@@ -82,7 +108,7 @@ pub async fn store_message(
     sender: (i64, &str),
     payload: &[u8],
     queue_cap: u64,
-    commit_epoch: Option<u64>,
+    epoch: Option<MlsEpoch>,
     rejoined: &[String],
 ) -> Result<(String, Vec<String>), ApiError> {
     let (sender_user, sender_device) = sender;
@@ -116,11 +142,19 @@ pub async fn store_message(
             ));
         }
     }
-    let commit_hash = commit_epoch.map(|_| {
+    if let Some(MlsEpoch::Message(epoch)) = epoch {
+        let expected: Option<i64> =
+            sqlx::query_scalar("SELECT commit_epoch FROM conversations WHERE id = $1")
+                .bind(conversation_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| internal())?
+                .ok_or_else(ApiError::not_found)?;
+        check_epoch(epoch, expected)?;
+    }
+    if let Some(MlsEpoch::Commit(epoch)) = epoch {
         use sha2::Digest as _;
-        crate::auth::hex_encode(&sha2::Sha256::digest(payload))
-    });
-    if let (Some(epoch), Some(hash)) = (commit_epoch, &commit_hash) {
+        let hash = crate::auth::hex_encode(&sha2::Sha256::digest(payload));
         if !crate::routes::conversations::lock_conversation(&mut tx, conversation_id)
             .await
             .map_err(|_| internal())?
@@ -140,16 +174,13 @@ pub async fn store_message(
         {
             return Ok((last_id, Vec::new()));
         }
-        let epoch = i64::try_from(epoch).map_err(|_| ApiError::bad_request("bad_commit_epoch"))?;
-        if expected.is_some_and(|expected| epoch < expected) {
-            return Err(ApiError::conflict("stale_epoch"));
-        }
+        let epoch = check_epoch(epoch, expected)?;
         sqlx::query(
             "UPDATE conversations SET commit_epoch = $1, last_commit_hash = $2, last_commit_id = $3
              WHERE id = $4",
         )
         .bind(epoch + 1)
-        .bind(hash)
+        .bind(&hash)
         .bind(&message_id)
         .bind(conversation_id)
         .execute(&mut *tx)
@@ -179,7 +210,7 @@ pub async fn store_message(
     // A commit goes back to its sender too, in order with everything else,
     // so a sender whose reply was lost still learns its commit was taken
     // before any commit built on top of it.
-    if commit_epoch.is_some() {
+    if matches!(epoch, Some(MlsEpoch::Commit(_))) {
         recipients.push((sender_device.to_string(),));
     }
     if recipients.is_empty() {

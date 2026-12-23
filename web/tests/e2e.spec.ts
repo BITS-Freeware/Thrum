@@ -371,6 +371,119 @@ test("an add whose commit does not get through splits nobody off the group", asy
   for (const context of contexts) await context.close();
 });
 
+/** Start a named group from the chat list and wait until its page shows. */
+async function createGroup(page: Page, name: string, members: string[]): Promise<void> {
+  await page.getByRole("link", { name: "New chat" }).click();
+  await page.getByLabel("Members (comma-separated usernames)").fill(members.join(", "));
+  await page.getByLabel("Group name (optional)").fill(name);
+  await page.getByRole("button", { name: "Create" }).click();
+  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+}
+
+/** Type a message on an open conversation and press Send. */
+async function send(page: Page, text: string): Promise<void> {
+  await page.getByLabel("message text").fill(text);
+  await page.getByRole("button", { name: "Send" }).click();
+}
+
+test("a message overtaken by a change to the group is encrypted again", async ({ browser }) => {
+  const contexts = await Promise.all([1, 2, 3].map(() => browser.newContext()));
+  const [jane, kurt, lena] = await Promise.all(contexts.map((context) => context.newPage()));
+  await register(jane, "jane");
+  await register(kurt, "kurt");
+  await register(lena, "lena");
+  await createGroup(jane, "overtaken", ["kurt"]);
+  await expect(kurt.getByRole("link", { name: "overtaken", exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
+  await openConversation(kurt, "overtaken");
+
+  // Kurt's message leaves his browser, and is held on the way while Jane
+  // adds Lena. Her commit takes the epoch it was encrypted in.
+  const answers: number[] = [];
+  let release = (): void => {};
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let held = (): void => {};
+  const onItsWay = new Promise<void>((resolve) => (held = resolve));
+  await kurt.route("**/v1/conversations/*/messages?epoch=*", async (route) => {
+    held();
+    await released;
+    const response = await route.fetch();
+    answers.push(response.status());
+    await route.fulfill({ response });
+  });
+  await send(kurt, "for all three");
+  await onItsWay;
+  await jane.getByRole("link", { name: "Details", exact: true }).click();
+  await jane.getByLabel("Add member by username").fill("lena");
+  await jane.getByRole("button", { name: "Add" }).click();
+  await expect(lena.getByRole("link", { name: "overtaken", exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
+  await openConversation(lena, "overtaken");
+  release();
+
+  // The server refuses it, Kurt's browser applies the commit and encrypts
+  // it again, and Lena, who joined in between, can read it.
+  await expect(lena.getByText("for all three")).toBeVisible({ timeout: 20_000 });
+  await expect(kurt.getByText("for all three")).toHaveCount(1);
+  expect(answers[0]).toBe(409);
+  expect(answers).toContain(201);
+  for (const context of contexts) await context.close();
+});
+
+test("a member added back does not send into the group they were removed from", async ({
+  browser,
+  request,
+}) => {
+  const contexts = await Promise.all([1, 2].map(() => browser.newContext()));
+  const [mona, nils] = await Promise.all(contexts.map((context) => context.newPage()));
+  await register(mona, "mona");
+  await register(nils, "nils");
+  await createGroup(mona, "revolving", ["nils"]);
+  await expect(nils.getByRole("link", { name: "revolving", exact: true })).toBeVisible({
+    timeout: 20_000,
+  });
+  await openConversation(nils, "revolving");
+
+  // Mona removes Nils: the server's half through the API, then her browser
+  // removes his device from the group when it next syncs.
+  const session = await (
+    await request.post("/v1/sessions", {
+      data: { username: "mona", password: PASSWORD, device_label: "api" },
+    })
+  ).json();
+  const headers = { authorization: `Bearer ${session.token}` };
+  const [conversation] = await (await request.get("/v1/conversations", { headers })).json();
+  const members = `/v1/conversations/${conversation.id}/members`;
+  expect((await request.delete(`${members}/nils`, { headers })).status()).toBe(204);
+  await mona.getByRole("link", { name: "Chats", exact: true }).click();
+  await expect
+    .poll(async () => {
+      const [entry] = await (await request.get("/v1/conversations", { headers })).json();
+      return entry.epoch;
+    })
+    .toBeGreaterThan(conversation.epoch);
+
+  // The server lists him again, but nobody has brought his device back in.
+  const added = await request.post(members, { headers, data: { members: ["nils"] } });
+  expect(added.ok()).toBe(true);
+  await send(nils, "can anyone read this?");
+  await expect(nils.getByText(/it was not sent/)).toBeVisible({ timeout: 30_000 });
+  await expect(nils.getByRole("listitem").filter({ hasText: "can anyone" })).toHaveCount(0);
+
+  // Mona's browser adds him, and then his message goes through.
+  await openConversation(mona, "revolving");
+  await mona.getByRole("link", { name: "Details", exact: true }).click();
+  await mona.getByLabel("Add member by username").fill("nils");
+  await mona.getByRole("button", { name: "Add" }).click();
+  await mona.getByRole("link", { name: "Back", exact: true }).click();
+  await expect(async () => {
+    await send(nils, "now you can");
+    await expect(mona.getByText("now you can").first()).toBeVisible({ timeout: 3_000 });
+  }).toPass({ timeout: 40_000 });
+  for (const context of contexts) await context.close();
+});
 
 test("a device saved before post-quantum key agreement asks to start over", async ({
   browser,
