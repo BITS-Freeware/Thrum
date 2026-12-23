@@ -17,7 +17,7 @@ fn busy_config() -> thrum_server::config::Config {
     }
 }
 
-async fn count(app: &TestApp, sql: &str, bind: &str) -> i64 {
+async fn count(app: &TestApp, sql: &'static str, bind: &str) -> i64 {
     sqlx::query_scalar::<_, i64>(sql)
         .bind(bind)
         .fetch_one(&app.state.db)

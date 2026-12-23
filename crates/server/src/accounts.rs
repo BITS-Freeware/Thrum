@@ -1,8 +1,8 @@
 //! Account creation and login: password handling and device sessions.
 
 use argon2::Argon2;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use rand::RngCore;
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use sqlx::AnyPool;
 use std::sync::OnceLock;
 use thrum_core::UserName;
@@ -34,17 +34,10 @@ pub fn validate_password(password: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// A random 16-byte salt, base64 encoded for the PHC string.
-fn random_salt() -> SaltString {
-    let mut bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut bytes);
-    SaltString::encode_b64(&bytes[..]).expect("salt encoding")
-}
-
-/// Hash a password with Argon2id (default parameters of the argon2 crate).
+/// Hash a password with Argon2id (default parameters of the argon2 crate) and
+/// a random salt.
 fn hash_password(password: &str) -> Result<String, ApiError> {
-    let salt = random_salt();
-    let hash = Argon2::default().hash_password(password.as_bytes(), &salt)?;
+    let hash: PasswordHash = Argon2::default().hash_password(password.as_bytes())?;
     Ok(hash.to_string())
 }
 
@@ -54,11 +47,10 @@ fn hash_password(password: &str) -> Result<String, ApiError> {
 fn dummy_hash() -> &'static str {
     static DUMMY: OnceLock<String> = OnceLock::new();
     DUMMY.get_or_init(|| {
-        let salt = random_salt();
-        Argon2::default()
-            .hash_password(b"not a real password", &salt)
-            .expect("dummy hash")
-            .to_string()
+        let hash: PasswordHash = Argon2::default()
+            .hash_password(b"not a real password")
+            .expect("dummy hash");
+        hash.to_string()
     })
 }
 
@@ -116,7 +108,7 @@ pub async fn check_password(password: &str, stored: &str) -> Result<(), ApiError
 }
 
 /// Check a password against a stored PHC hash string.
-fn verify_password(password: &str, stored: &PasswordHash<'_>) -> Result<(), ApiError> {
+fn verify_password(password: &str, stored: &PasswordHash) -> Result<(), ApiError> {
     Argon2::default()
         .verify_password(password.as_bytes(), stored)
         .map_err(|_| ApiError::unauthorized("invalid_credentials"))

@@ -35,7 +35,7 @@ fn raw_key_package(identity: Vec<u8>) -> Vec<u8> {
             Some(&[CIPHERSUITE]),
             None,
             None,
-            None,
+            Some(&[CredentialType::Basic]),
         ))
         .build(CIPHERSUITE, &provider, &signer, credential_with_key)
         .unwrap()

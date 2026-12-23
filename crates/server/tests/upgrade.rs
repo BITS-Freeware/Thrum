@@ -81,13 +81,13 @@ async fn queued_in_the_dump(app: &TestApp) -> Vec<String> {
         true => "messages.seq",
         false => "messages.rowid",
     };
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT messages.payload FROM messages \
          JOIN deliveries ON deliveries.message_id = messages.id \
          JOIN devices ON devices.id = deliveries.device_id \
          JOIN users ON users.id = devices.user_id \
          WHERE users.username = 'carol' ORDER BY {order}"
-    ))
+    )))
     .fetch_all(&app.state.db)
     .await
     .expect("queued messages")

@@ -237,10 +237,10 @@ async fn a_welcome_is_stored_with_its_commit_or_not_at_all() {
             thrum_server::db::Backend::Sqlite => "rowid",
             thrum_server::db::Backend::Postgres => "seq",
         };
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT payload, (SELECT COUNT(*) FROM deliveries WHERE message_id = messages.id)
              FROM messages ORDER BY {order}"
-        ))
+        )))
         .fetch_all(&app.state.db)
         .await
         .unwrap()

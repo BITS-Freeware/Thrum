@@ -98,7 +98,10 @@ impl TestApp {
                 .connect(&url)
                 .await
                 .expect("database to fill");
-            sqlx::raw_sql(sql).execute(&pool).await.expect("dump");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&pool)
+                .await
+                .expect("dump");
             pool.close().await;
         }
         let state = thrum_server::state::AppState::connect_database(&db_url, cfg)

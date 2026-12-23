@@ -20,8 +20,8 @@ state saved by 0.2.x: start every client over with fresh state (see
   The server refuses a key package of any other suite with `400
   unsupported_ciphersuite`, clients refuse such packages and welcomes, and
   a migration drops the classical key packages a server stored before.
-  The suite's code point is provisional (issue #63). Signatures stay
-  Ed25519.
+  The suite's code point is `0x0010`, which the IETF draft asks IANA for
+  (issue #63). Signatures stay Ed25519.
 - The CLI's TLS runs on rustls with the `aws-lc-rs` provider and offers
   the hybrid `X25519MLKEM768` key exchange first, falling back to X25519,
   P-256 and P-384. No crate in the build uses `ring` any more. The
@@ -67,6 +67,11 @@ state saved by 0.2.x: start every client over with fresh state (see
 - Saved client state records its ciphersuite. State from 0.2.x is refused:
   the CLI names the files to remove, and the web client offers to start
   over and clears its browser storage.
+- Building takes Rust 1.100 and Node 26. The Compose file's PostgreSQL is 19,
+  and keeps its data in another place in the volume (see "Upgrading" in the
+  self-hosting guide). Every dependency is on its current version, among them
+  OpenMLS 0.10, sqlx 0.9 with SQLite 3.54, argon2 0.6, reqwest 0.13, Vite 8,
+  and TypeScript 7.
 - `openmls`, `openmls_rust_crypto` and `openmls_basic_credential` are
   pinned to exact versions. Dependencies build optimized in debug and test
   builds, which keeps tests at the default caps fast.
