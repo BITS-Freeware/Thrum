@@ -30,6 +30,7 @@ import { initWasm } from "./wasmModule";
 
 import { Api, ApiError, type ConversationInfo, type Session } from "./api";
 import {
+  LOCAL_NOTE,
   getMessage,
   loadConversations,
   loadDeviceJson,
@@ -1296,7 +1297,7 @@ export class CryptoSession {
   private async noteRoster(conversationId: string, text: string): Promise<void> {
     await saveMessage({
       conversationId,
-      messageId: `local-${text}`,
+      messageId: `${LOCAL_NOTE}${text}`,
       sender: "thrum",
       text,
       edited: false,

@@ -2,59 +2,15 @@
 /// register, chat live over WebSocket, form a group, and share an
 /// encrypted attachment whose downloaded bytes must match the original.
 
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { PASSWORD, createGroup, openConversation, register, send } from "./helpers";
+
 const ALICE = "alice";
 const BOB = "bob";
-const PASSWORD = "correct-horse-battery-staple";
-
-/** Register a fresh account through the UI and land on the chat list. */
-async function register(page: Page, username: string): Promise<void> {
-  await page.goto("/");
-  // Log console messages and network activity during registration
-  const consoleMessages: string[] = [];
-  page.on("console", (msg) => consoleMessages.push(`${msg.type()}: ${msg.text()}`));
-  page.on("pageerror", (err) => consoleMessages.push(`pageerror: ${err.message}`));
-  const networkLog: string[] = [];
-  page.on("request", (req) => networkLog.push(`REQ ${req.method()} ${req.url()}`));
-  page.on("response", (res) => networkLog.push(`RES ${res.status()} ${res.url()}`));
-  page.on("requestfailed", (req) => networkLog.push(`FAIL ${req.method()} ${req.url()} :: ${req.failure()?.errorText ?? "?"}`));
-  const logsBefore = consoleMessages.length;
-
-  await page.getByRole("button", { name: "Create an account" }).click();
-  await page.getByLabel("Username").fill(username);
-  await page.getByLabel("Password").fill(PASSWORD);
-  await page.getByRole("button", { name: "Create account" }).click();
-
-  // Wait for either success (Chats heading) or error message
-  const chatsHeading = page.getByRole("heading", { name: "Chats" });
-  const errorMsg = page.locator(".error");
-
-  try {
-    await expect(
-      Promise.race([
-        chatsHeading.waitFor({ state: "visible", timeout: 30_000 }).then(() => "ok"),
-        errorMsg.waitFor({ state: "visible", timeout: 30_000 }).then(async () => {
-          const text = await errorMsg.textContent();
-          throw new Error(`Registration error: ${text}`);
-        }),
-      ]),
-    ).resolves.toBe("ok");
-  } catch (caught) {
-    console.log("Console logs during registration:", consoleMessages.slice(logsBefore));
-    console.log("Network activity during registration:", networkLog);
-    throw caught;
-  }
-}
-
-async function openConversation(page: Page, label: string): Promise<void> {
-  // Click the conversation link directly (no "Chats" nav link in current UI)
-  await page.getByRole("link", { name: label, exact: true }).click();
-  await expect(page.getByRole("heading", { name: label }).first()).toBeVisible();
-}
 
 test("two users chat live, form a group, and share an encrypted attachment", async ({
   browser,
@@ -371,21 +327,6 @@ test("an add whose commit does not get through splits nobody off the group", asy
   for (const context of contexts) await context.close();
 });
 
-/** Start a named group from the chat list and wait until its page shows. */
-async function createGroup(page: Page, name: string, members: string[]): Promise<void> {
-  await page.getByRole("link", { name: "New chat" }).click();
-  await page.getByLabel("Members (comma-separated usernames)").fill(members.join(", "));
-  await page.getByLabel("Group name (optional)").fill(name);
-  await page.getByRole("button", { name: "Create" }).click();
-  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
-}
-
-/** Type a message on an open conversation and press Send. */
-async function send(page: Page, text: string): Promise<void> {
-  await page.getByLabel("message text").fill(text);
-  await page.getByRole("button", { name: "Send" }).click();
-}
-
 test("a message overtaken by a change to the group is encrypted again", async ({ browser }) => {
   const contexts = await Promise.all([1, 2, 3].map(() => browser.newContext()));
   const [jane, kurt, lena] = await Promise.all(contexts.map((context) => context.newPage()));
@@ -493,7 +434,12 @@ test("a device saved before post-quantum key agreement asks to start over", asyn
   await register(page, "olivia");
 
   // Make the saved device look like one from before the switch: state
-  // then carried no ciphersuite.
+  // then carried no ciphersuite. The client is not running meanwhile, or it
+  // could save its current state over the change.
+  await page.route("**/blank", (route) =>
+    route.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+  );
+  await page.goto("/blank");
   await page.evaluate(
     () =>
       new Promise<void>((resolve, reject) => {
@@ -513,7 +459,7 @@ test("a device saved before post-quantum key agreement asks to start over", asyn
         };
       }),
   );
-  await page.reload();
+  await page.goto("/");
   await expect(
     page.getByRole("heading", { name: "This browser's Thrum data is from an older version" }),
   ).toBeVisible();
