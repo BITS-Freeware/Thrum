@@ -183,14 +183,15 @@ pub async fn connect(url: &str) -> sqlx::Result<(AnyPool, Backend)> {
             .close()
             .await?;
     }
+    if backend == Backend::Sqlite {
+        migrate_sqlite(&connect_url).await?;
+    }
     let pool = sqlx::any::AnyPoolOptions::new()
         .max_connections(8)
         .after_connect(|conn, _meta| {
             Box::pin(async move {
-                // SQLite defaults foreign_keys to off per connection; turn it
-                // on so ON DELETE CASCADE and REFERENCES enforcement match
-                // PostgreSQL's always-on behaviour.  WAL is already enabled
-                // once by the pool initialiser so it persists.
+                // Enforce REFERENCES and ON DELETE CASCADE as PostgreSQL
+                // always does, whatever the driver's default is.
                 if conn.backend_name() == "SQLite" {
                     sqlx::query("PRAGMA foreign_keys = ON")
                         .execute(&mut *conn)
@@ -206,13 +207,39 @@ pub async fn connect(url: &str) -> sqlx::Result<(AnyPool, Backend)> {
         })
         .connect(&connect_url)
         .await?;
-    if backend == Backend::Sqlite {
-        sqlx::query("PRAGMA journal_mode=WAL")
-            .execute(&pool)
-            .await?;
+    if backend == Backend::Postgres {
+        migrations(backend).run(&pool).await?;
     }
-    migrations(backend).run(&pool).await?;
     Ok((pool, backend))
+}
+
+/// Turn on WAL, which persists in the file, and apply SQLite's migrations
+/// on a connection of their own with foreign keys off. A migration that
+/// rebuilds a table drops the old one, and with foreign keys on that would
+/// delete every row that references it. The setting cannot change inside a
+/// transaction, and each migration runs in one, so it is set here. What the
+/// foreign keys would have refused is checked at the end instead.
+async fn migrate_sqlite(connect_url: &str) -> sqlx::Result<()> {
+    use sqlx::Connection;
+    let mut conn = sqlx::AnyConnection::connect(connect_url).await?;
+    for pragma in [
+        "PRAGMA journal_mode = WAL",
+        "PRAGMA secure_delete = ON",
+        "PRAGMA foreign_keys = OFF",
+    ] {
+        sqlx::query(pragma).execute(&mut conn).await?;
+    }
+    migrations(Backend::Sqlite).run(&mut conn).await?;
+    let broken = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&mut conn)
+        .await?
+        .len();
+    if broken > 0 {
+        return Err(sqlx::Error::Protocol(format!(
+            "the database has {broken} rows that reference a missing row"
+        )));
+    }
+    conn.close().await
 }
 
 #[cfg(test)]
@@ -296,5 +323,92 @@ mod migration_tests {
             .await
             .unwrap();
         assert_eq!(devices, devices_before, "accounts and devices stay");
+    }
+
+    /// Upgrading keeps every account and what belongs to it, although the
+    /// users table is rebuilt, and an id is not given out twice after it.
+    #[tokio::test]
+    async fn the_users_table_is_rebuilt_without_losing_what_references_it() {
+        sqlx::any::install_default_drivers();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sqlite");
+        let pool = AnyPool::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        let mut before = migrations(Backend::Sqlite);
+        before.migrations = before
+            .migrations
+            .iter()
+            .filter(|migration| migration.version < 17)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        before.run(&pool).await.unwrap();
+        for statement in [
+            "INSERT INTO users (username, password_hash, created_at) VALUES ('alice', 'x', 7), ('bob', 'y', 8)",
+            "INSERT INTO devices (id, user_id, token_hash, created_at)
+             SELECT 'd-' || username, id, 'h-' || username, 0 FROM users WHERE username <> '~departed'",
+            "INSERT INTO conversations (id, created_at, owner_user_id)
+             SELECT 'c1', 0, id FROM users WHERE username = 'alice'",
+            "INSERT INTO conversation_members (conversation_id, user_id, joined_at)
+             SELECT 'c1', id, 0 FROM users WHERE username <> '~departed'",
+            "INSERT INTO blocks (user_id, blocked_user_id, created_at)
+             SELECT a.id, b.id, 0 FROM users a, users b WHERE a.username = 'bob' AND b.username = 'alice'",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        let summary = "SELECT group_concat(line, ' ') FROM (
+             SELECT u.id || ':' || u.username || ':' || u.created_at || ':' || COALESCE(d.id, '-')
+                    || ':' || (SELECT COUNT(*) FROM conversation_members m WHERE m.user_id = u.id)
+                    || ':' || (SELECT COUNT(*) FROM blocks b WHERE b.user_id = u.id)
+                    || ':' || (SELECT COUNT(*) FROM conversations c WHERE c.owner_user_id = u.id) AS line
+             FROM users u LEFT JOIN devices d ON d.user_id = u.id ORDER BY u.id)";
+        let old: String = sqlx::query_scalar(summary).fetch_one(&pool).await.unwrap();
+        assert!(old.contains("alice:7:d-alice:1:0:1"), "{old}");
+        pool.close().await;
+
+        let (pool, _) = connect(path.to_str().unwrap()).await.unwrap();
+        let new: String = sqlx::query_scalar(summary).fetch_one(&pool).await.unwrap();
+        assert_eq!(new, old);
+
+        // The references still point at the rebuilt table, and cascade.
+        let newest: i64 =
+            sqlx::query_scalar("DELETE FROM users WHERE username = 'bob' RETURNING id")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE id = 'd-bob'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(devices, 0);
+        let next: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, created_at) VALUES ('carol', 'z', 9) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(next > newest, "id {newest} was given out again");
+    }
+
+    /// Decision 0009 item 4: name lookups seek on both backends.
+    #[tokio::test]
+    async fn a_name_lookup_uses_an_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, _) = connect(dir.path().join("t.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT id FROM users WHERE lower(username) = lower($1)",
+        )
+        .bind("alice")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(
+            plan.iter()
+                .any(|row| row.3.contains("idx_users_username_lower")),
+            "{plan:?}"
+        );
     }
 }

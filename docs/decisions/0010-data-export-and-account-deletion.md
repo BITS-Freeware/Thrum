@@ -12,15 +12,41 @@ This decides what both mean for a server that holds only ciphertext.
 `GET /v1/account/export` answers one JSON document holding everything the
 server knows about the calling user:
 
-- `account`: username and creation time;
-- `devices`: id, label, creation and revocation times;
+- `account`: id, username and creation time;
+- `devices`: id, label, creation and revocation times, and the registered
+  signature key;
+- `key_packages`: the stored key packages by id, device, upload time and
+  whether each is the last-resort one, and `key_package_uploads`: the
+  SHA-256 and time of every one-time package uploaded (decision 0022);
 - `conversations`: id, name, creation time, when the user joined, the
-  member list and the owner, for every conversation the user belongs to;
+  member list, the owner, and the user's open requests to be welcomed again
+  (decision 0020), for every conversation the user belongs to;
+- `removals`: conversations an admin removed the user from, and when;
+- `invites`: the invites the user minted: id, conversation, creation,
+  expiry and revocation times, and the use limit and count;
+- `blocks`: whom the user blocked, and when;
 - `messages`: the messages the user's devices sent, including in a
   conversation the user has since left, and the ones queued for the user's
-  devices: id, conversation, sender name, time, and the payload the server
-  stored (decision 0016; this used to be every stored message);
+  devices: id, conversation, sender name, time, the payload the server
+  stored (decision 0016; this used to be every stored message), and when it
+  was queued for and delivered to each of the user's devices;
 - `blobs`: the user's uploaded attachments as id, size, and timestamps.
+
+It leaves out secrets the user already has or never sees (the hashes of
+the password, session tokens and invite tokens), the bytes of key packages,
+the server's own bookkeeping (commit epochs and insertion order), and what
+belongs to other people: a user is not told who blocked them.
+
+Format version 2 (2026-12-23) added key packages, uploads, removals,
+invites, blocks, signature keys and delivery times. A test lists every
+column of the schema with its place in the export or the reason it is left
+out, and fails when a migration adds one it does not list.
+
+Everything but the messages is read in one transaction that sees a single
+state of the database, so the parts agree with each other. Holding that
+transaction open while a slow client downloads would tie up a database
+connection, so the messages follow it page by page: those stored when the
+export began, less any delivered or expired in the meantime.
 
 Message payloads are exported exactly as stored: ciphertext. The server
 cannot decrypt them (decision 0006), and the export must not become a

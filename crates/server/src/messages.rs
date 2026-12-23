@@ -166,16 +166,7 @@ pub async fn store_message(
             .map_err(|_| internal())?;
         }
     }
-    sqlx::query("INSERT INTO messages (id, conversation_id, sender_device, payload, created_at) VALUES ($1, $2, $3, $4, $5)")
-        .bind(&message_id)
-        .bind(conversation_id)
-        .bind(sender_device)
-        .bind(payload)
-        .bind(created_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| internal())?;
-    let recipients = sqlx::query_as::<_, (String,)>(
+    let mut recipients = sqlx::query_as::<_, (String,)>(
         "SELECT d.id FROM conversation_members m
          JOIN devices d ON d.user_id = m.user_id
          WHERE m.conversation_id = $1 AND d.revoked_at IS NULL AND d.id != $2",
@@ -188,10 +179,23 @@ pub async fn store_message(
     // A commit goes back to its sender too, in order with everything else,
     // so a sender whose reply was lost still learns its commit was taken
     // before any commit built on top of it.
-    let mut recipients = recipients;
     if commit_epoch.is_some() {
         recipients.push((sender_device.to_string(),));
     }
+    if recipients.is_empty() {
+        // Nobody to keep it for: the sender's is the only device here.
+        tx.commit().await.map_err(|_| internal())?;
+        return Ok((message_id, Vec::new()));
+    }
+    sqlx::query("INSERT INTO messages (id, conversation_id, sender_device, payload, created_at) VALUES ($1, $2, $3, $4, $5)")
+        .bind(&message_id)
+        .bind(conversation_id)
+        .bind(sender_device)
+        .bind(payload)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| internal())?;
     for (device_id,) in &recipients {
         sqlx::query(
             "INSERT INTO deliveries (message_id, device_id, queued_at) VALUES ($1, $2, $3)",
@@ -216,17 +220,48 @@ pub async fn store_message(
 /// Delete undelivered deliveries past their keep-time, then message rows
 /// that no longer have any undelivered delivery. The server keeps no
 /// delivered history: clients store what they need.
+///
+/// The sweeper runs this once a minute. A message normally goes when its
+/// last recipient acknowledges it ([`mark_delivered`]); this covers what
+/// expired, and what was left when a recipient's device was deleted. The
+/// messages to delete are found before anything is written, so SQLite's
+/// write lock is not held while the table is read.
 pub async fn cleanup_expired(db: &AnyPool, keep_older_than: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM deliveries WHERE delivered_at IS NULL AND queued_at < $1")
-        .bind(keep_older_than)
-        .execute(db)
-        .await?;
-    sqlx::query(
-        "DELETE FROM messages WHERE NOT EXISTS (
+    let expired: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM deliveries WHERE delivered_at IS NULL AND queued_at < $1",
+    )
+    .bind(keep_older_than)
+    .fetch_one(db)
+    .await?;
+    if expired > 0 {
+        sqlx::query("DELETE FROM deliveries WHERE delivered_at IS NULL AND queued_at < $1")
+            .bind(keep_older_than)
+            .execute(db)
+            .await?;
+    }
+    let done: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM messages WHERE NOT EXISTS (
              SELECT 1 FROM deliveries d
              WHERE d.message_id = messages.id AND d.delivered_at IS NULL
          )",
     )
+    .fetch_all(db)
+    .await?;
+    for message_id in done {
+        delete_if_delivered(db, &message_id).await?;
+    }
+    Ok(())
+}
+
+/// Delete a message no device is still waiting for.
+async fn delete_if_delivered(db: &AnyPool, message_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM messages WHERE id = $1 AND NOT EXISTS (
+             SELECT 1 FROM deliveries d
+             WHERE d.message_id = messages.id AND d.delivered_at IS NULL
+         )",
+    )
+    .bind(message_id)
     .execute(db)
     .await?;
     Ok(())
@@ -240,11 +275,14 @@ pub const CATCH_UP_PAGE: i64 = 100;
 pub type QueueCursor = (i64, i64);
 
 /// One page of a device's undelivered messages, oldest first, after
-/// `after`, as frames, with the cursor of the page's last message.
+/// `after`, as frames, with the cursor of the page's last message. What was
+/// queued before `keep_older_than` has expired and is left out, whether or
+/// not the sweeper has deleted it yet.
 pub async fn undelivered_page(
     db: &AnyPool,
     backend: crate::db::Backend,
     device_id: &str,
+    keep_older_than: i64,
     after: Option<QueueCursor>,
 ) -> Result<(Vec<ServerFrame>, Option<QueueCursor>), sqlx::Error> {
     // Stable catch-up order: creation time, then insertion order. SQLite
@@ -264,6 +302,7 @@ pub async fn undelivered_page(
          JOIN users u ON u.id = sd.user_id
          WHERE d.device_id = $1 AND d.delivered_at IS NULL
            AND (m.created_at > $2 OR (m.created_at = $2 AND {tiebreak} > $3))
+           AND d.queued_at >= $5
          ORDER BY m.created_at, {tiebreak}
          LIMIT $4"
     ))
@@ -271,6 +310,7 @@ pub async fn undelivered_page(
     .bind(after_time)
     .bind(after_order)
     .bind(CATCH_UP_PAGE)
+    .bind(keep_older_than)
     .fetch_all(db)
     .await?;
     let cursor = rows.last().map(|row| (row.3, row.5));
@@ -291,7 +331,14 @@ pub async fn undelivered_page(
     Ok((frames, cursor))
 }
 
-/// Mark one delivery delivered; true when a pending row was updated.
+/// Mark one delivery delivered, and delete the message once no device is
+/// waiting for it; true when a pending row was updated.
+///
+/// The two statements commit one after the other on purpose. Of two devices
+/// that acknowledge at once, the later delete then sees both deliveries
+/// done, and a delete takes its locks in the order account deletion does
+/// (message, then deliveries). A crash in between leaves the message to the
+/// sweeper.
 pub async fn mark_delivered(
     db: &AnyPool,
     message_id: &str,
@@ -306,5 +353,10 @@ pub async fn mark_delivered(
     .bind(device_id)
     .execute(db)
     .await?;
-    Ok(result.rows_affected() > 0)
+    let updated = result.rows_affected() > 0;
+    if updated {
+        // The acknowledgement stands even if this fails; the sweeper is next.
+        let _ = delete_if_delivered(db, message_id).await;
+    }
+    Ok(updated)
 }

@@ -43,6 +43,25 @@ state saved by 0.2.x: start every client over with fresh state (see
 - `openmls`, `openmls_rust_crypto` and `openmls_basic_credential` are
   pinned to exact versions. Dependencies build optimized in debug and test
   builds, which keeps tests at the default caps fast.
+- The account export (format version 2) also holds the caller's blocks,
+  the invites they minted, their stored key packages and upload history,
+  the conversations they were removed from, their devices' signature keys,
+  and when each message was queued and delivered. Everything but the
+  messages comes from one database snapshot (decision 0010, #26).
+- The server deletes a message as soon as its last recipient acknowledges
+  it, and looks for expired messages once a minute instead of on every
+  send and connection, which scanned the whole table while holding
+  SQLite's write lock (#27).
+
+### Fixed
+
+- `serde_json` is updated to 1.0.157 for RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650. Thrum was not exposed: only the server enables the
+  feature they concern, and it never parses untrusted input into the types
+  they affect.
+- On SQLite, a new account no longer gets the id of the newest account
+  after it is deleted, and name lookups use an index, as on PostgreSQL. The
+  migration rebuilds the `users` table (decision 0009, #27).
 
 ## [0.2.2] - 2026-12-03
 

@@ -49,7 +49,7 @@ async fn export_empty_account() {
     assert_eq!(resp.status(), 200);
     let doc: serde_json::Value = resp.json().await.expect("export body");
     assert_eq!(doc["format"], "thrum-export");
-    assert_eq!(doc["version"], 1);
+    assert_eq!(doc["version"], 2);
     assert_eq!(doc["account"]["username"], "alice");
     // Login creates a device, so it's not empty.
     assert!(!doc["devices"].as_array().unwrap().is_empty()); // login creates a device
