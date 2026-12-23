@@ -10,6 +10,7 @@
 
 use axum::Json;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
@@ -43,9 +44,10 @@ const ROLE_HEADER: &str = "x-thrum-key-package-role";
 pub async fn upload(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let authed = auth::authenticate(&state, &headers).await?;
+    let body = body.map_err(|error| ApiError::unread_body(error, "key_package_too_large"))?;
     if body.is_empty() {
         return Err(ApiError::bad_request("empty_key_package"));
     }

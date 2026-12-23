@@ -67,6 +67,9 @@ pub struct Chat {
     /// How many times each message from a later epoch than its group was
     /// left queued in this process (see [`EARLY`]).
     early: Mutex<HashMap<String, u32>>,
+    /// The blobs of payloads this process is done with (see
+    /// [`Chat::envelope_bytes`]).
+    spent_blobs: Mutex<HashSet<String>>,
     /// Held while this process uses the device, so no other one does.
     _lock: DeviceLock,
 }
@@ -87,6 +90,10 @@ const SEND_TRIES: u32 = 5;
 /// How many times a blob that holds MLS bytes is downloaded before a copy
 /// that does not match its digest counts as never sent.
 const BLOB_TRIES: u32 = 3;
+
+/// How many blobs a process remembers being done with, so that the memory
+/// stays small however long it runs.
+const SPENT_BLOBS: usize = 1024;
 
 /// The start of the error `interpret` returns for a message from a later
 /// epoch than its group, which is left queued for the next connection.
@@ -151,6 +158,7 @@ impl Chat {
             store: Mutex::new(Store::load(state_file)?),
             rosters: Mutex::new(HashMap::new()),
             early: Mutex::new(HashMap::new()),
+            spent_blobs: Mutex::new(HashSet::new()),
             _lock: lock,
         })
     }
@@ -594,9 +602,9 @@ impl Chat {
             report.push(conversation_id, "pending", identity);
         }
         if !packages.is_empty() {
-            // The welcome goes out only once the server took the commit, so
-            // nobody joins a group state that lost to another commit. If it
-            // lost, the next sync adds these devices again.
+            // The server stores the welcome with the commit or not at all,
+            // so nobody joins a group state that lost to another commit. If
+            // it lost, the next sync adds these devices again.
             let pending = self
                 .crypto
                 .stage_add_members(conversation_id, &packages, &rejoins)
@@ -760,27 +768,13 @@ impl Chat {
         self.persist()?;
         let mut last_error = String::new();
         for _ in 0..3 {
-            match self
-                .send_mls(Kind::Mls, &pending.commit, async |payload| {
-                    self.client
-                        .send_commit(
-                            &self.session.token,
-                            conversation_id,
-                            payload,
-                            pending.epoch,
-                            &pending.rejoined,
-                        )
-                        .await
-                })
-                .await
-            {
+            match self.send_commit(conversation_id, pending).await {
                 Ok(Some(_)) => {
                     self.crypto
                         .confirm_commit(conversation_id)
                         .map_err(|error| error.to_string())?;
                     self.persist()?;
                     self.pin_group_keys(conversation_id);
-                    self.send_unsent_welcome(conversation_id).await?;
                     return Ok(true);
                 }
                 Ok(None) => {
@@ -805,46 +799,85 @@ impl Chat {
         Err(last_error)
     }
 
-    /// Send MLS bytes with `send`, which posts one relay payload. The bytes
-    /// ride in the envelope when it fits in the relay's message limit, and
+    /// Send a staged commit together with its welcome. The bytes of each
+    /// ride in its envelope when that fits in the relay's message limit, and
     /// go to the blob store first otherwise (decision 0023). A server whose
     /// limit is lower than the default answers `413`, and the same bytes go
-    /// as a blob.
-    async fn send_mls<T>(
+    /// as blobs. `Ok(None)` when another commit took the epoch.
+    async fn send_commit(
         &self,
-        kind: Kind,
-        bytes: &[u8],
-        mut send: impl AsyncFnMut(&[u8]) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let outgoing = Outgoing::new(kind, bytes, MESSAGE_MAX_BYTES);
-        match self.send_outgoing(&outgoing, &mut send).await {
-            Err(error) if outgoing.blob.is_none() && error.ends_with(" 413: message_too_large") => {
-                self.send_outgoing(&Outgoing::as_blob(kind, bytes), &mut send)
-                    .await
+        conversation_id: &str,
+        pending: &thrum_core::mls::PendingCommit,
+    ) -> Result<Option<String>, String> {
+        let send = async |wrap: fn(Kind, &[u8]) -> Outgoing| {
+            let commit = wrap(Kind::Mls, &pending.commit);
+            let welcome = pending
+                .welcome
+                .as_ref()
+                .map(|welcome| wrap(Kind::Welcome, welcome));
+            for outgoing in [Some(&commit), welcome.as_ref()].into_iter().flatten() {
+                self.store_blob(outgoing).await?;
             }
+            self.client
+                .send_commit(
+                    &self.session.token,
+                    conversation_id,
+                    &commit.payload,
+                    welcome.as_ref().map(|welcome| &welcome.payload[..]),
+                    pending.epoch,
+                    &pending.rejoined,
+                )
+                .await
+        };
+        match send(|kind, bytes| Outgoing::new(kind, bytes, MESSAGE_MAX_BYTES)).await {
+            Err(error) if too_large(&error) => send(Outgoing::as_blob).await,
             result => result,
         }
     }
 
-    async fn send_outgoing<T>(
+    /// Send an encrypted message, in the same two ways as
+    /// [`Chat::send_commit`]. `Ok(None)` when a commit took its epoch.
+    async fn send_message(
         &self,
-        outgoing: &Outgoing,
-        send: &mut impl AsyncFnMut(&[u8]) -> Result<T, String>,
-    ) -> Result<T, String> {
-        if let Some((blob, bytes)) = &outgoing.blob {
-            match self
-                .client
-                .upload_blob(&self.session.token, &blob.id, bytes)
+        conversation_id: &str,
+        wire: &[u8],
+        epoch: u64,
+    ) -> Result<Option<String>, String> {
+        let send = async |outgoing: Outgoing| {
+            self.store_blob(&outgoing).await?;
+            self.client
+                .send_in_epoch(
+                    &self.session.token,
+                    conversation_id,
+                    &outgoing.payload,
+                    epoch,
+                )
                 .await
-            {
-                Ok(()) => {}
-                // The id is the digest of the bytes, so the blob is there
-                // already: an earlier try stored it and its answer was lost.
-                Err(error) if error.ends_with(" 409: blob_exists") => {}
-                Err(error) => return Err(error),
-            }
+        };
+        match send(Outgoing::new(Kind::Mls, wire, MESSAGE_MAX_BYTES)).await {
+            Err(error) if too_large(&error) => send(Outgoing::as_blob(Kind::Mls, wire)).await,
+            result => result,
         }
-        send(&outgoing.payload).await
+    }
+
+    /// Upload the blob of a payload that has one. Its id is the digest of
+    /// its bytes, so an id that is taken was taken by an earlier try whose
+    /// answer was lost. That try may still be storing the bytes, and a
+    /// payload sent before they are there would be dropped by whoever reads
+    /// it first, so the blob counts as sent only once it can be fetched.
+    async fn store_blob(&self, outgoing: &Outgoing) -> Result<(), String> {
+        let Some((blob, bytes)) = &outgoing.blob else {
+            return Ok(());
+        };
+        let token = &self.session.token;
+        match self.client.upload_blob(token, &blob.id, bytes).await {
+            Err(error) if error.ends_with(" 409: blob_exists") => {}
+            result => return result,
+        }
+        match self.client.fetch_blob(token, &blob.id).await? {
+            Some(stored) if blob.matches(&stored) => Ok(()),
+            _ => Err("request failed: the server is still storing the upload".to_string()),
+        }
     }
 
     /// The MLS bytes an envelope carries, fetched from the blob store when
@@ -854,11 +887,22 @@ impl Chat {
     /// a few times, since one can be damaged on the way, but not forever:
     /// a sender could name a digest that no blob matches. `Err` when the
     /// blob store cannot be reached, so the payload stays queued.
+    ///
+    /// MLS never sends the same bytes twice, so a blob whose payload has
+    /// been dealt with is not downloaded for another one. Otherwise a few
+    /// bytes from a member could make every other device download as much as
+    /// a blob holds, each time.
     async fn envelope_bytes(&self, envelope: &Envelope) -> Result<Option<Vec<u8>>, String> {
         let Some(blob) = envelope.blob() else {
             return Ok(envelope.data());
         };
-        if !blob.has_valid_id() {
+        if !blob.has_valid_id()
+            || self
+                .spent_blobs
+                .lock()
+                .expect("blobs lock")
+                .contains(&blob.id)
+        {
             return Ok(None);
         }
         for _ in 0..BLOB_TRIES {
@@ -877,7 +921,7 @@ impl Chat {
     }
 
     /// Settle what an earlier change left behind: resend a commit still
-    /// pending, and send the welcome of a commit the server took.
+    /// pending.
     async fn settle_pending(&self, conversation_id: &str) -> Result<(), String> {
         if let Some(pending) = self
             .crypto
@@ -885,21 +929,6 @@ impl Chat {
             .map_err(|error| error.to_string())?
         {
             self.send_staged(conversation_id, &pending).await?;
-        }
-        self.send_unsent_welcome(conversation_id).await
-    }
-
-    /// Send the welcome of a confirmed commit, if one is waiting.
-    async fn send_unsent_welcome(&self, conversation_id: &str) -> Result<(), String> {
-        if let Some(welcome) = self.crypto.unsent_welcome(conversation_id) {
-            self.send_mls(Kind::Welcome, &welcome, async |payload| {
-                self.client
-                    .send_message(&self.session.token, conversation_id, payload)
-                    .await
-            })
-            .await?;
-            self.crypto.welcome_sent(conversation_id);
-            self.persist()?;
         }
         Ok(())
     }
@@ -988,14 +1017,7 @@ impl Chat {
                 .encrypt(conversation_id, app_bytes)
                 .map_err(|error| error.to_string())?;
             self.persist()?;
-            let taken = self
-                .send_mls(Kind::Mls, &wire, async |payload| {
-                    self.client
-                        .send_in_epoch(&self.session.token, conversation_id, payload, epoch)
-                        .await
-                })
-                .await?;
-            if let Some(id) = taken {
+            if let Some(id) = self.send_message(conversation_id, &wire, epoch).await? {
                 return Ok(id);
             }
             self.catch_up_after_refusal(conversation_id, epoch).await?;
@@ -1302,10 +1324,17 @@ impl Chat {
         sender_username: &str,
         payload: &[u8],
     ) -> Result<Option<String>, String> {
-        Ok(self
+        let line = self
             .interpret_raw(conversation_id, message_id, sender_username, payload)
-            .await?
-            .map(|line| crate::display::clean(&line)))
+            .await?;
+        if let Some(blob) = decode_envelope(payload).as_ref().and_then(Envelope::blob) {
+            let mut spent = self.spent_blobs.lock().expect("blobs lock");
+            if spent.len() == SPENT_BLOBS {
+                spent.clear();
+            }
+            spent.insert(blob.id.clone());
+        }
+        Ok(line.map(|line| crate::display::clean(&line)))
     }
 
     async fn interpret_raw(
@@ -1445,13 +1474,14 @@ impl Chat {
                         };
                         if tries <= EARLY_TRIES {
                             Err(format!(
-                                "{EARLY} than this device's group, so a commit before it \
-                                 has not arrived yet"
+                                "{EARLY} than this device's group, so the commit or welcome \
+                                 before it has not arrived yet"
                             ))
                         } else {
                             crate::errln!(
                                 "message not applied: it is from a later epoch than this \
-                                 device's group and the commit before it is not coming"
+                                 device's group, or a group it is not in, and what came \
+                                 before it is not coming"
                             );
                             Ok(None)
                         }
@@ -1611,6 +1641,11 @@ fn state_file_attachments_dir(state_file: &Path) -> PathBuf {
 
 fn encode_b64(bytes: &[u8]) -> String {
     BASE64.encode(bytes)
+}
+
+/// Whether the server refused a payload for its size.
+fn too_large(error: &str) -> bool {
+    error.ends_with(" 413: message_too_large")
 }
 
 fn decode_b64(text: &str) -> Result<Vec<u8>, base64::DecodeError> {

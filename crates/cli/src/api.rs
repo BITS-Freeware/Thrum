@@ -583,11 +583,14 @@ impl Client {
     /// Send an MLS commit built in `epoch`. The server takes one commit per
     /// epoch: `Ok(Some(id))` when it took this one (or had taken it before,
     /// for a retry), `Ok(None)` when another commit took the epoch first.
+    /// `welcome` is the payload for the devices it adds: the server stores
+    /// both or neither (decision 0025).
     pub async fn send_commit(
         &self,
         token: &str,
         conversation_id: &str,
         payload: &[u8],
+        welcome: Option<&[u8]>,
         epoch: u64,
         rejoined: &[String],
     ) -> Result<Option<String>, String> {
@@ -598,7 +601,13 @@ impl Client {
             url.query_pairs_mut()
                 .append_pair("rejoined", &rejoined.join(","));
         }
-        self.send_ordered(token, url, payload).await
+        let mut body = payload.to_vec();
+        if let Some(welcome) = welcome {
+            url.query_pairs_mut()
+                .append_pair("welcome", &welcome.len().to_string());
+            body.extend_from_slice(welcome);
+        }
+        self.send_ordered(token, url, body).await
     }
 
     /// Send an application message encrypted in `epoch`: `Ok(Some(id))` when
@@ -614,7 +623,7 @@ impl Client {
         let mut url = self.endpoint(&["v1", "conversations", conversation_id, "messages"])?;
         url.query_pairs_mut()
             .append_pair("epoch", &epoch.to_string());
-        self.send_ordered(token, url, payload).await
+        self.send_ordered(token, url, payload.to_vec()).await
     }
 
     /// Send a payload the server orders by epoch; `Ok(None)` when it answers
@@ -623,14 +632,14 @@ impl Client {
         &self,
         token: &str,
         url: reqwest::Url,
-        payload: &[u8],
+        body: Vec<u8>,
     ) -> Result<Option<String>, String> {
         let response = self
             .http
             .post(url)
             .bearer_auth(token)
             .header("content-type", "application/octet-stream")
-            .body(payload.to_vec())
+            .body(body)
             .send()
             .await
             .map_err(|error| format!("request failed: {error}"))?;
@@ -648,8 +657,8 @@ impl Client {
             .ok_or_else(|| "server sent no message id".to_string())
     }
 
-    /// Send an opaque payload that has no epoch of its own (a welcome) to a
-    /// conversation; returns the message id.
+    /// Send an opaque payload without saying which epoch it belongs to;
+    /// returns the message id. The clients say it for everything they send.
     pub async fn send_message(
         &self,
         token: &str,

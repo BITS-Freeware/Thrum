@@ -71,9 +71,17 @@ pub fn routes(state: AppState) -> Router {
             "/v1/conversations",
             get(conversations::list).post(conversations::create),
         )
+        // A commit and its welcome come in one body, each as large as a
+        // message may be.
         .route(
             "/v1/conversations/{conversation_id}/messages",
-            post(conversations::send_message),
+            post(conversations::send_message).layer(DefaultBodyLimit::max(
+                state
+                    .cfg
+                    .message_max_bytes
+                    .saturating_mul(2)
+                    .saturating_add(4096),
+            )),
         )
         .route(
             "/v1/conversations/{conversation_id}/name",

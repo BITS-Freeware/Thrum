@@ -31,13 +31,14 @@ content.
 2. To start a conversation with someone, a client fetches one key package for
    each target device from the server's key package directory. That fetch
    requires the caller's session.
-3. The initiating client builds the MLS group (a two-member group for a
-   one-to-one chat) and sends the MLS commit and welcome messages through the
-   server. The server checks membership requests against its conversation
-   records but cannot read inside them. A client marks a commit with the
-   epoch it was built in, and the server takes one commit per epoch, so
-   two devices changing the group at once cannot both go through
-   (decision 0018).
+3. The initiating client builds the MLS group (a two-member group for a one-
+   to-one chat) and sends the MLS commit and its welcome through the server
+   in one request; the server stores both or neither, so whatever a new
+   member can read is queued after the welcome (decision 0025). The server
+   checks membership requests against its conversation records but cannot
+   read inside them. A client marks a commit with the epoch it was built in,
+   and the server takes one commit per epoch, so two devices changing the
+   group at once cannot both go through (decision 0018).
    All groups use one hybrid post-quantum ciphersuite, X-Wing (ML-KEM-768
    with X25519); the server stores no key package of another suite
    (decision 0023). A commit or welcome too large for one message goes to
@@ -49,9 +50,10 @@ content.
    the epoch it was encrypted in, and the server refuses one whose epoch a
    commit already took, so a device that is behind catches up and encrypts
    again instead of sending into a group the others have left (decision
-   0024). A device that gets a message
-   from a later epoch than its group leaves it queued and reconnects, so
-   the commits before it come first (decision 0019).
+   0024). A device that gets a message from a later epoch than its group,
+   or for a group it has not joined yet, leaves it queued and reconnects,
+   so that the commits and the welcome before it come first (decisions 0019
+   and 0025).
 5. Every device of every member is a member of the MLS group, so all of a
    user's devices see the same history from the epoch they joined. A
    device that refuses a membership change it saw late asks to be welcomed

@@ -87,6 +87,7 @@ async fn a_commit_that_lost_its_epoch_is_dropped() {
             &bob_session.token,
             &conv,
             &encode_envelope(&Envelope::mls(&stale.commit)),
+            None,
             stale.epoch,
             &[],
         )
@@ -107,8 +108,9 @@ async fn a_commit_that_lost_its_epoch_is_dropped() {
 }
 
 /// The admin's add commit reaches the server but its reply is lost. The
-/// server hands the commit back, the admin merges it, and the next sync
-/// sends the welcome, so the new member joins the group everyone is in.
+/// welcome came with it, so the new member joins although the admin's
+/// device knows nothing yet. The server hands the commit back, and the
+/// admin merges it.
 #[tokio::test]
 async fn a_commit_whose_reply_was_lost_is_merged_when_it_comes_back() {
     let server = Server::spawn().await;
@@ -139,24 +141,30 @@ async fn a_commit_whose_reply_was_lost_is_merged_when_it_comes_back() {
         .stage_add_members(&conv, &[package], &[])
         .expect("stage");
     offline.save(&mls_dir(&alice_path)).expect("save");
+    let welcome = encode_envelope(&Envelope::welcome(pending.welcome.as_ref().unwrap()));
     let taken = client
         .send_commit(
             &alice_session.token,
             &conv,
             &encode_envelope(&Envelope::mls(&pending.commit)),
+            Some(&welcome),
             pending.epoch,
             &[],
         )
         .await
         .expect("send");
     assert!(taken.is_some(), "the server took it; alice never heard");
+    drain(&dave).await;
+    assert_eq!(dave.group_members(&conv).expect("dave joined").len(), 3);
+    drain(&bob).await;
+    let first = bob.send_text(&conv, "hello dave").await.expect("send");
+    drain(&dave).await;
+    assert!(dave.find_message(&first).is_some(), "dave reads bob");
 
     let alice = Chat::open(client.clone(), alice_session.clone(), &alice_path).expect("reopen");
     alice.sync().await.expect("sync");
     assert_eq!(alice.group_members(&conv).expect("group").len(), 3);
     drain(&bob).await;
-    drain(&dave).await;
-    assert_eq!(dave.group_members(&conv).expect("dave joined").len(), 3);
     let hello = alice.send_text(&conv, "welcome dave").await.expect("send");
     drain(&bob).await;
     drain(&dave).await;
@@ -308,4 +316,32 @@ async fn a_message_that_arrives_before_its_commit_is_kept_for_later() {
         Ok(None),
         "dropped once the tries are used up"
     );
+}
+
+/// Frames pushed at the same moment can overtake each other. A message
+/// that gets ahead of the welcome is left queued, and reads after it.
+#[tokio::test]
+async fn a_message_that_overtakes_the_welcome_is_kept_for_later() {
+    let server = Server::spawn().await;
+    let client = Client::new(server.base.clone());
+    let dir = tempfile::tempdir().expect("dir");
+    let (alice, _, _) = user(&client, dir.path(), "alice").await;
+    let (bob, _, _) = user(&client, dir.path(), "bob").await;
+    let conv = alice
+        .create_conversation(&["bob".into()], "")
+        .await
+        .expect("create");
+    let sent = alice.send_text(&conv, "hello bob").await.expect("send");
+    let payload: Vec<u8> = sqlx::query_scalar("SELECT payload FROM messages WHERE id = $1")
+        .bind(&sent)
+        .fetch_one(&server.state.db)
+        .await
+        .expect("queued");
+    let early = bob
+        .interpret(&conv, &sent, "alice", &payload)
+        .await
+        .expect_err("bob is not in the group yet");
+    assert!(thrum_cli::chat::is_early(&early), "{early}");
+    bob.catch_up().await.expect("catch up");
+    assert!(bob.find_message(&sent).is_some(), "bob reads it");
 }

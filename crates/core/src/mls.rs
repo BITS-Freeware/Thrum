@@ -216,11 +216,12 @@ pub enum Incoming {
     Commit,
     /// Nothing actionable (an old epoch, not for this device, duplicate).
     Ignored,
-    /// A message from a later epoch than this device's group is in: a
-    /// commit before it has not been applied yet. Nothing changed. The
-    /// commit may still be on its way (frames can arrive out of order), so
-    /// the caller should leave the message queued and take it again after
-    /// the commits before it, rather than drop it for good.
+    /// A message from a later epoch than this device's group is in, or for
+    /// a group it is not in yet: a commit or the welcome before it has not
+    /// been applied yet. Nothing changed. What it needs may still be on its
+    /// way (frames can arrive out of order), so the caller should leave the
+    /// message queued and take it again after that, rather than drop it for
+    /// good.
     Early,
     /// A commit that the server's roster does not allow. Nothing was
     /// merged and the device state is as it was before the call, so the
@@ -229,8 +230,7 @@ pub enum Incoming {
 }
 
 /// A commit this device built and the server has not taken yet: the epoch
-/// it was built in, the serialized commit, and the welcome to send once the
-/// server takes it.
+/// it was built in, the serialized commit, and the welcome to send with it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingCommit {
     pub epoch: u64,
@@ -246,11 +246,6 @@ pub struct PendingCommit {
 /// to OpenMLS's own values, so they are saved and restored with them.
 fn pending_key(conversation_id: &str) -> Vec<u8> {
     format!("thrum/pending-commit/{conversation_id}").into_bytes()
-}
-
-/// Where the welcome of a confirmed commit waits until it is sent.
-fn welcome_key(conversation_id: &str) -> Vec<u8> {
-    format!("thrum/unsent-welcome/{conversation_id}").into_bytes()
 }
 
 /// A device's MLS state: key store, signer and credential.
@@ -738,7 +733,6 @@ impl DeviceCrypto {
             group.delete(self.provider.storage()).map_err(other)?;
         }
         self.store_pending(conversation_id, None)?;
-        self.store_welcome(conversation_id, None);
         Ok(())
     }
 
@@ -762,47 +756,13 @@ impl DeviceCrypto {
         self.stored_pending(conversation_id)
     }
 
-    /// The server took this device's pending commit: merge it. Its
-    /// welcome, if any, waits in [`DeviceCrypto::unsent_welcome`] until the
-    /// caller has sent it.
+    /// The server took this device's pending commit, and with it the
+    /// welcome (decision 0025): merge it.
     pub fn confirm_commit(&self, conversation_id: &str) -> Result<(), MlsError> {
         let mut group = self.group_mut(conversation_id)?;
-        let welcome = self
-            .stored_pending(conversation_id)?
-            .and_then(|p| p.welcome);
         group.merge_pending_commit(&self.provider).map_err(other)?;
         self.store_pending(conversation_id, None)?;
-        self.store_welcome(conversation_id, welcome.as_deref());
         Ok(())
-    }
-
-    /// The welcome of a confirmed commit that has not been sent yet.
-    pub fn unsent_welcome(&self, conversation_id: &str) -> Option<Vec<u8>> {
-        self.provider
-            .storage()
-            .values
-            .read()
-            .unwrap()
-            .get(&welcome_key(conversation_id))
-            .cloned()
-    }
-
-    /// The welcome from [`DeviceCrypto::unsent_welcome`] reached the server.
-    pub fn welcome_sent(&self, conversation_id: &str) {
-        self.store_welcome(conversation_id, None);
-    }
-
-    fn store_welcome(&self, conversation_id: &str, welcome: Option<&[u8]>) {
-        let key = welcome_key(conversation_id);
-        let mut values = self.provider.storage().values.write().unwrap();
-        match welcome {
-            Some(welcome) => {
-                values.insert(key, welcome.to_vec());
-            }
-            None => {
-                values.remove(&key);
-            }
-        }
     }
 
     fn stored_pending(&self, conversation_id: &str) -> Result<Option<PendingCommit>, MlsError> {
@@ -890,21 +850,31 @@ impl DeviceCrypto {
         message: &[u8],
         roster: &ServerRoster,
     ) -> Result<Incoming, MlsError> {
-        let mut group = match self.group(conversation_id)? {
-            Some(group) => group,
-            None => return Ok(Incoming::Ignored),
+        let Some(mut group) = self.group(conversation_id)? else {
+            // A message may have overtaken the welcome that lets this
+            // device in. A commit that did is part of the welcome.
+            let message = guard_panics(|| {
+                MlsMessageIn::tls_deserialize_exact_bytes(message)
+                    .map_err(other)?
+                    .try_into_protocol_message()
+                    .map_err(other)
+            });
+            return Ok(match message {
+                Ok(message) if message.content_type() == ContentType::Application => {
+                    Incoming::Early
+                }
+                _ => Incoming::Ignored,
+            });
         };
         // The server hands a commit back to its sender too. This device
         // cannot decrypt its own message, so it knows its pending commit by
-        // its bytes: the server took it, so merge it. Its welcome waits to
-        // be sent.
+        // its bytes: the server took it, so merge it.
         if group.pending_commit().is_some()
             && let Some(pending) = self.stored_pending(conversation_id)?
             && pending.commit == message
         {
             group.merge_pending_commit(&self.provider).map_err(other)?;
             self.store_pending(conversation_id, None)?;
-            self.store_welcome(conversation_id, pending.welcome.as_deref());
             return Ok(Incoming::Commit);
         }
         let message = guard_panics(|| {
@@ -1662,7 +1632,6 @@ mod tests {
             alice.pending_commit(&conversation).unwrap(),
             Some(pending.clone())
         );
-        assert_eq!(alice.unsent_welcome(&conversation), None);
 
         // The server relays the commit to bob, and back to alice.
         assert!(matches!(
@@ -1675,13 +1644,10 @@ mod tests {
         ));
         assert_eq!(alice.group_epoch(&conversation).unwrap(), before + 1);
         assert_eq!(alice.pending_commit(&conversation).unwrap(), None);
-        let welcome = alice.unsent_welcome(&conversation).expect("welcome waits");
-        assert_eq!(Some(welcome.clone()), pending.welcome);
+        let welcome = pending.welcome.expect("a welcome for carol");
         carol
             .process_welcome(&conversation, &welcome, &roster)
             .expect("carol joins the group alice and bob are in");
-        alice.welcome_sent(&conversation);
-        assert_eq!(alice.unsent_welcome(&conversation), None);
         let hello = alice.encrypt(&conversation, b"hello").unwrap();
         for reader in [&bob, &carol] {
             assert!(matches!(
@@ -1713,7 +1679,7 @@ mod tests {
             alice.process_incoming(&conversation, &pending.commit, &roster),
             Ok(Incoming::Commit)
         ));
-        let welcome = alice.unsent_welcome(&conversation).expect("welcome waits");
+        let welcome = pending.welcome.expect("a welcome for bob");
         bob.process_welcome(&conversation, &welcome, &roster)
             .expect("bob joins again");
         assert_eq!(alice.group_members(&conversation).unwrap().len(), 2);
@@ -1810,11 +1776,6 @@ mod tests {
             None,
             "mine is gone"
         );
-        assert_eq!(
-            alice.unsent_welcome(&conversation),
-            None,
-            "and so is its welcome"
-        );
         // Alice's own commit, relayed late, changes nothing.
         assert!(matches!(
             alice.process_incoming(&conversation, &mine.commit, &roster),
@@ -1858,13 +1819,14 @@ mod tests {
             Incoming::Commit
         ));
 
-        // A later message cannot be decrypted by bob, even with the bytes.
+        // A later message cannot be decrypted by bob, even with the bytes:
+        // he has no group to read it in.
         let later = alice
             .encrypt(&conversation, b"after removal")
             .expect("encrypt");
         assert!(matches!(
             bob.process_incoming(&conversation, &later, &roster),
-            Ok(Incoming::Ignored) | Err(_)
+            Ok(Incoming::Early)
         ));
     }
 

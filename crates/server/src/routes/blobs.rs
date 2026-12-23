@@ -9,6 +9,7 @@
 
 use axum::Json;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
@@ -33,9 +34,10 @@ const BLOB_ID_HEADER: &str = "x-thrum-blob-id";
 pub async fn upload(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let authed = auth::authenticate(&state, &headers).await?;
+    let body = body.map_err(|error| ApiError::unread_body(error, "too_large"))?;
     let raw_id = headers
         .get(BLOB_ID_HEADER)
         .and_then(|value| value.to_str().ok())

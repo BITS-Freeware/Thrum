@@ -200,7 +200,7 @@ impl DeviceState {
     }
 
     /// The commit this device staged and has neither confirmed nor
-    /// discarded: `{ epoch, commit, rejoined }`, or `null`.
+    /// discarded: `{ epoch, commit, welcome, rejoined }`, or `null`.
     pub fn pending_commit(&self, conversation_id: &str) -> Result<JsValue, JsValue> {
         match self
             .inner
@@ -212,8 +212,8 @@ impl DeviceState {
         }
     }
 
-    /// The server took the pending commit: merge it. Its welcome, if any,
-    /// waits in [`DeviceState::unsent_welcome`].
+    /// The server took the pending commit, and its welcome with it: merge
+    /// it.
     pub fn confirm_commit(&self, conversation_id: &str) -> Result<(), JsValue> {
         self.inner.confirm_commit(conversation_id).map_err(js_error)
     }
@@ -221,19 +221,6 @@ impl DeviceState {
     /// Another commit took the epoch: drop the pending commit.
     pub fn discard_commit(&self, conversation_id: &str) -> Result<(), JsValue> {
         self.inner.discard_commit(conversation_id).map_err(js_error)
-    }
-
-    /// The welcome of a confirmed commit that has not been sent, or `null`.
-    pub fn unsent_welcome(&self, conversation_id: &str) -> JsValue {
-        match self.inner.unsent_welcome(conversation_id) {
-            Some(welcome) => array(&welcome).into(),
-            None => JsValue::NULL,
-        }
-    }
-
-    /// The welcome from [`DeviceState::unsent_welcome`] reached the server.
-    pub fn welcome_sent(&self, conversation_id: &str) {
-        self.inner.welcome_sent(conversation_id);
     }
 
     /// Drop this device's copy of the group, after asking to be welcomed
@@ -357,8 +344,8 @@ impl DeviceState {
     }
 }
 
-/// A pending commit as `{ epoch, commit, rejoined }`. Its welcome stays
-/// inside the device until the commit is confirmed.
+/// A pending commit as `{ epoch, commit, welcome, rejoined }`, where
+/// `welcome` is `null` when it adds nobody.
 fn pending_object(pending: &core::mls::PendingCommit) -> Result<JsValue, JsValue> {
     let rejoined = js_sys::Array::new();
     for device_id in &pending.rejoined {
@@ -367,6 +354,13 @@ fn pending_object(pending: &core::mls::PendingCommit) -> Result<JsValue, JsValue
     object(&[
         ("epoch", (pending.epoch as f64).into()),
         ("commit", array(&pending.commit).into()),
+        (
+            "welcome",
+            match &pending.welcome {
+                Some(welcome) => array(welcome).into(),
+                None => JsValue::NULL,
+            },
+        ),
         ("rejoined", rejoined.into()),
     ])
 }
@@ -648,6 +642,11 @@ pub fn decode_envelope(payload: Uint8Array) -> Result<JsValue, JsValue> {
     if let Some(blob) = decoded.blob() {
         // An id a server could not have issued never goes into a request.
         if !blob.has_valid_id() {
+            return Ok(JsValue::NULL);
+        }
+        // Nor is there a blob of a size that JavaScript cannot count to; an
+        // error here would keep the message queued for good.
+        if blob.size > js_sys::Number::MAX_SAFE_INTEGER as u64 {
             return Ok(JsValue::NULL);
         }
         return object(&[

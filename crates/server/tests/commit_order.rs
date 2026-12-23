@@ -222,3 +222,86 @@ async fn a_payload_is_a_commit_or_a_message_not_both() {
         assert_eq!(status, 400, "{query}");
     }
 }
+
+/// A commit's welcome is stored with it, right after it, and for the others
+/// only; a repeated commit stores neither again, and a refused one neither.
+#[tokio::test]
+async fn a_welcome_is_stored_with_its_commit_or_not_at_all() {
+    let app = TestApp::spawn().await;
+    let alice = user(&app, "alice").await;
+    let bob = user(&app, "bob").await;
+    let conv = conversation(&app, alice["token"].as_str().unwrap(), &["bob"]).await;
+    let stored = async || -> Vec<(Vec<u8>, i64)> {
+        let order = match app.state.backend {
+            thrum_server::db::Backend::Sqlite => "rowid",
+            thrum_server::db::Backend::Postgres => "seq",
+        };
+        sqlx::query_as(&format!(
+            "SELECT payload, (SELECT COUNT(*) FROM deliveries WHERE message_id = messages.id)
+             FROM messages ORDER BY {order}"
+        ))
+        .fetch_all(&app.state.db)
+        .await
+        .unwrap()
+    };
+
+    let both = b"commitwelcome";
+    let (status, id) = send_with(&app, &alice, &conv, both, "?commit_epoch=0&welcome=7").await;
+    assert_eq!(status, 201);
+    let expected = vec![(b"commit".to_vec(), 2), (b"welcome".to_vec(), 1)];
+    assert_eq!(stored().await, expected);
+    assert_eq!(queued_for(&app, &id.clone().unwrap()).await.len(), 2);
+
+    // The same again, as after a lost reply.
+    let again = send_with(&app, &alice, &conv, both, "?commit_epoch=0&welcome=7").await;
+    assert_eq!(again, (201, id));
+    // Another commit for the epoch, with a welcome of its own.
+    let (status, _) = send_with(
+        &app,
+        &bob,
+        &conv,
+        b"losershere",
+        "?commit_epoch=0&welcome=4",
+    )
+    .await;
+    assert_eq!(status, 409);
+    // A length that leaves no commit or no welcome, or comes without one.
+    for query in [
+        "?commit_epoch=1&welcome=0",
+        "?commit_epoch=1&welcome=13",
+        "?commit_epoch=1&welcome=14",
+        "?epoch=1&welcome=7",
+        "?welcome=7",
+    ] {
+        let (status, _) = send_with(&app, &alice, &conv, both, query).await;
+        assert_eq!(status, 400, "{query}");
+    }
+    assert_eq!(stored().await, expected);
+}
+
+/// The message limit holds for the commit and the welcome each, so both at
+/// the limit are taken together.
+#[tokio::test]
+async fn a_commit_and_its_welcome_may_each_be_as_large_as_a_message() {
+    let limit = 2 * 1024 * 1024;
+    let app = TestApp::spawn_with(thrum_server::config::Config {
+        message_max_bytes: limit,
+        ..Default::default()
+    })
+    .await;
+    let alice = user(&app, "alice").await;
+    let _bob = user(&app, "bob").await;
+    let conv = conversation(&app, alice["token"].as_str().unwrap(), &["bob"]).await;
+    for (commit, welcome, status) in [
+        (limit + 1, limit, 413),
+        (limit, limit + 1, 413),
+        (limit, limit, 201),
+    ] {
+        let query = format!("?commit_epoch=0&welcome={welcome}");
+        let body = vec![7u8; commit + welcome];
+        assert_eq!(
+            send_with(&app, &alice, &conv, &body, &query).await.0,
+            status
+        );
+    }
+}

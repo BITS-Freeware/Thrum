@@ -277,6 +277,108 @@ test("a key package of another device than the one asked for is not added", asyn
   for (const context of contexts) await context.close();
 });
 
+test("a message pushed ahead of the welcome it needs is read after it", async ({ browser }) => {
+  const contexts = await Promise.all([1, 2].map(() => browser.newContext()));
+  const [yara, zeno] = await Promise.all(contexts.map((context) => context.newPage()));
+
+  // On zeno's first connection, the welcome is held back until the message
+  // after it has been handed over.
+  let connections = 0;
+  let overtook = false;
+  await zeno.routeWebSocket("**/v1/ws", (socket) => {
+    connections += 1;
+    const server = socket.connectToServer();
+    const reorder = connections === 1;
+    let held: string | Buffer | null = null;
+    server.onMessage((frame) => {
+      const { type, payload_base64: payload } = JSON.parse(String(frame));
+      const welcome =
+        type === "message" && atob(payload as string).includes('"kind":"welcome"');
+      if (reorder && welcome) {
+        held = frame;
+        return;
+      }
+      socket.send(frame);
+      if (held !== null && type === "message") {
+        overtook = true;
+        socket.send(held);
+        held = null;
+      }
+    });
+  });
+  await register(yara, "yara");
+  await register(zeno, "zeno");
+  await createGroup(yara, "overtaken", ["zeno"]);
+  await send(yara, "first words");
+
+  await openConversationWhenListed(zeno, "overtaken");
+  await expect(zeno.getByText("first words")).toBeVisible({ timeout: 20_000 });
+  expect(overtook).toBe(true);
+  expect(connections).toBe(2);
+  for (const context of contexts) await context.close();
+});
+
+test("payloads that lead nowhere are dealt with once", async ({ browser }) => {
+  const contexts = await Promise.all([1, 2].map(() => browser.newContext()));
+  const [abel, bela] = await Promise.all(contexts.map((context) => context.newPage()));
+  await register(abel, "abel");
+  await register(bela, "bela");
+  await createGroup(abel, "junk", ["bela"]);
+  await openConversationWhenListed(bela, "junk");
+  let downloads = 0;
+  bela.on("request", (request) => {
+    if (request.method() === "GET" && request.url().includes("/v1/blobs/")) downloads += 1;
+  });
+  let connections = 0;
+  bela.on("websocket", (socket) => {
+    if (socket.url().endsWith("/v1/ws")) connections += 1;
+  });
+
+  // One blob that holds no MLS message, named many times; one that is not
+  // what the message says; one of a size no number can hold; and none.
+  await abel.evaluate(async (modules) => {
+    const [db, api] = await Promise.all(modules.map((path) => import(path)));
+    const session = await db.loadSession();
+    const relay = new api.Api(location.origin);
+    relay.setToken(session.token);
+    const [conversation] = await db.loadConversations();
+    const bytes = new TextEncoder().encode("not an MLS message");
+    const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+    const other = "ab".repeat(16);
+    await relay.uploadBlob(digest.slice(0, 32), bytes);
+    await relay.uploadBlob(other, bytes);
+    const name = async (blob: string) =>
+      await relay.sendMessage(
+        conversation.id,
+        new TextEncoder().encode(`{"kind":"mls","blob":${blob}}`),
+      );
+    for (let round = 0; round < 4; round += 1) {
+      await name(`{"id":"${digest.slice(0, 32)}","size":${bytes.length},"sha256":"${digest}"}`);
+      await name(`{"id":"${other}","size":1,"sha256":"${digest}"}`);
+      await name(`{"id":"${"cd".repeat(16)}","size":18446744073709551615,"sha256":"${digest}"}`);
+      await name(`{"id":"${"ef".repeat(16)}","size":1,"sha256":"${digest}"}`);
+    }
+  }, ["/src/db.ts", "/src/api.ts"]);
+  await send(abel, "still talking");
+  await expect(bela.getByText("still talking")).toBeVisible({ timeout: 20_000 });
+  // Once, three tries, never, and once.
+  expect(downloads).toBe(5);
+  expect(connections).toBe(0);
+
+  // None of it is offered again.
+  const warnings: string[] = [];
+  bela.on("console", (message) => {
+    if (message.type() === "warning") warnings.push(message.text());
+  });
+  await bela.reload();
+  await expect(bela.getByText("connected", { exact: true })).toBeVisible({ timeout: 20_000 });
+  await bela.waitForTimeout(1_000);
+  expect(warnings).toEqual([]);
+  for (const context of contexts) await context.close();
+});
+
 /** Wait for a conversation to appear in the chat list, then open it. */
 async function openConversationWhenListed(page: Page, label: string): Promise<void> {
   await expect(page.getByRole("link", { name: label, exact: true })).toBeVisible({

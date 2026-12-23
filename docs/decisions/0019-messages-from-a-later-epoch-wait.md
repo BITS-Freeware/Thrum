@@ -35,14 +35,15 @@ a device that had already read the first through catch-up.
 3. **In catch-up an early message is dropped at once, and live ones after
    a few tries.** Catch-up comes in the order the server stored the
    messages, so a message still early there needs a commit that is never
-   coming: one the device refused, or one sent while it was removed (a
-   member added back gets the add's commit before its welcome). One
+   coming: one the device refused, or one sent while it was removed. One
    process leaves the same live message queued at most `EARLY_TRIES` (3)
    times, so a server that keeps reordering cannot stop every connection
    at the same place.
 4. **The web client leaves it queued too.** It does not acknowledge an
    early message, as it already does for a message that comes before its
-   group's welcome; the next connection offers it again.
+   group's welcome; the next connection offers it again. *(Replaced by
+   decision 0025: a message before its welcome is early too, and the web
+   client follows choices 2 and 3.)*
 5. **The server pushes live frames right after storing.** The send route
    broadcasts before its opportunistic sweep of expired messages, with no
    wait between the stored row and the push, so live frames go out in the

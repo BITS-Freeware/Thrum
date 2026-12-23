@@ -25,8 +25,9 @@ be taken between the answer and the send. The CLI did not ask (decision
 
 1. **A client says which epoch a message was encrypted in.** It sends an
    application message with `?epoch=N`, as it sends a commit with
-   `?commit_epoch=N`. A welcome has no epoch and is sent as before. A
-   request with both is refused with `400 two_epochs`.
+   `?commit_epoch=N`. A welcome belongs to its commit and has no epoch of
+   its own (decision 0025). A request with both is refused with `400
+   two_epochs`.
 2. **The server refuses a message whose epoch a commit already took**, with
    `409 stale_epoch`. It reads the epoch in the transaction that stores the
    message, and stores nothing when it refuses.

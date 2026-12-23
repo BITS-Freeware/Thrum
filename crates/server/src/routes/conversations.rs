@@ -2,6 +2,7 @@
 
 use axum::Json;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
@@ -15,7 +16,7 @@ use thrum_core::roster::MAX_REJOINED;
 use crate::auth;
 use crate::error::ApiError;
 use crate::frames::encode_payload;
-use crate::messages::{self, MlsEpoch};
+use crate::messages::{self, CommitExtras, MlsEpoch};
 use crate::state::AppState;
 
 /// Longest group name a server accepts.
@@ -146,12 +147,16 @@ pub struct SendQuery {
     /// With `commit_epoch`: comma-separated device ids this commit welcomes
     /// back after they asked to rejoin.
     pub rejoined: Option<String>,
+    /// With `commit_epoch`: how many bytes at the end of the body are the
+    /// welcome for the devices the commit adds.
+    pub welcome: Option<usize>,
 }
 
 /// `POST /v1/conversations/{conversation_id}/messages`: store an opaque
 /// payload and deliver it to the other member devices. With
 /// `?commit_epoch=N` the payload is a commit for epoch N, taken only if no
-/// other commit took that epoch first. With `?epoch=N` it is a message
+/// other commit took that epoch first; the welcome that belongs to it
+/// follows it in the body, its length in `welcome`. With `?epoch=N` it is a message
 /// encrypted in epoch N, taken only while no commit has taken that epoch
 /// (see [`messages::store_message`] and [`messages::MlsEpoch`]).
 pub async fn send_message(
@@ -159,9 +164,10 @@ pub async fn send_message(
     headers: HeaderMap,
     Path(conversation_id): Path<String>,
     Query(query): Query<SendQuery>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let authed = auth::authenticate(&state, &headers).await?;
+    let body = body.map_err(|error| ApiError::unread_body(error, "message_too_large"))?;
     state.limiter.check_keyed(
         crate::ratelimit::Limit::Send,
         &authed.device_id,
@@ -170,8 +176,21 @@ pub async fn send_message(
     if body.is_empty() {
         return Err(ApiError::bad_request("empty_message"));
     }
-    if body.len() > state.cfg.message_max_bytes {
-        return Err(ApiError::payload_too_large("message_too_large"));
+    // A welcome is stored with the commit it belongs to or not at all.
+    let (payload, welcome) = match query.welcome {
+        None => (&body[..], None),
+        Some(length) => {
+            let split = body.len().checked_sub(length).filter(|start| *start > 0);
+            let (Some(start), Some(_), true) = (split, query.commit_epoch, length > 0) else {
+                return Err(ApiError::bad_request("bad_welcome"));
+            };
+            (&body[..start], Some(&body[start..]))
+        }
+    };
+    for part in [Some(payload), welcome].into_iter().flatten() {
+        if part.len() > state.cfg.message_max_bytes {
+            return Err(ApiError::payload_too_large("message_too_large"));
+        }
     }
     let member = sqlx::query_as::<_, (i64,)>(
         "SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2",
@@ -200,31 +219,39 @@ pub async fn send_message(
     if rejoined.len() > MAX_REJOINED {
         return Err(ApiError::bad_request("too_many_rejoined"));
     }
-    let (message_id, recipients) = messages::store_message(
+    let stored = messages::store_message(
         &state.db,
         &conversation_id,
         (authed.user_id, &authed.device_id),
-        &body,
+        payload,
         state.cfg.queued_bytes_per_account,
         epoch,
-        &rejoined,
+        CommitExtras {
+            welcome,
+            rejoined: &rejoined,
+        },
     )
     .await?;
-    // Push to live connections right after the message is stored, with no
+    // Push to live connections right after the messages are stored, with no
     // wait in between, so live frames go out in the order the messages were
     // stored. A wait here would let a later message, even one sent by a
     // device that already saw this one through catch-up, be pushed first.
-    state.hub.broadcast(
-        &recipients,
-        &ServerFrame::Message {
-            conversation_id: conversation_id.clone(),
-            message_id: message_id.clone(),
-            sender_username: authed.username.clone(),
-            payload_base64: encode_payload(&body),
-            created_at: crate::accounts::now(),
-        },
-    );
-    Ok((StatusCode::CREATED, Json(json!({ "id": message_id }))))
+    for (message, payload) in stored
+        .iter()
+        .zip([Some(payload), welcome].into_iter().flatten())
+    {
+        state.hub.broadcast(
+            &message.recipients,
+            &ServerFrame::Message {
+                conversation_id: conversation_id.clone(),
+                message_id: message.id.clone(),
+                sender_username: authed.username.clone(),
+                payload_base64: encode_payload(payload),
+                created_at: crate::accounts::now(),
+            },
+        );
+    }
+    Ok((StatusCode::CREATED, Json(json!({ "id": stored[0].id }))))
 }
 
 /// True when `size` is over the operator's member cap. A cap of zero means

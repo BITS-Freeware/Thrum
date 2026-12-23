@@ -40,7 +40,8 @@ into a group state nobody else had (#46).
    again. A commit still pending when a request kept failing is sent
    again before the device's next change.
 6. **A welcome goes out only after its commit was taken**, so nobody joins
-   a group state that lost.
+   a group state that lost. *(Replaced by decision 0025: the server takes
+   both in one request, or neither.)*
 7. **A device that is behind accepts a welcome for a group it holds.** The
    conversation list shows the epoch the server knows. Since the server
    removal comes first (#45), a removed member's device never gets the
@@ -57,6 +58,5 @@ into a group state nobody else had (#46).
 - A member can stop another member's commit only by committing first,
   which any member could always do.
 - The web client follows the same rules: it stages each commit, sends it
-  with its epoch, merges it once the server took it and sends a welcome
-  only after that. Before it encrypts, it reads the server's epoch and
-  catches up when its group is behind.
+  with its epoch, and merges it once the server took it. Before it encrypts,
+  it reads the server's epoch and catches up when its group is behind.

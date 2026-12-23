@@ -35,14 +35,14 @@ decision here is how Thrum uses it, not which library to use.
    message (commit or application). The server cannot tell them apart.
 6. **Control flow per conversation event:**
    - create conversation: server-side membership first, then one `add_members`
-     over the key packages of *all current devices of all members*, welcome
-     sent first (joiners need it), then the commit.
+     over the key packages of *all current devices of all members*.
    - add member: server-side membership first, then `add_members` with the new
-     devices' key packages, commit then welcome.
-   - remove member: MLS `remove_members` and the commit is sent *before* the
-     server-side member removal, so the removed member still receives and
-     processes it (forward secrecy) before the server stops delivering to
-     them.
+     devices' key packages. *(Decision 0025: here and on create, the commit
+     and its welcome go in one request, and the server stores both or
+     neither.)*
+   - remove member: server-side removal first, then MLS `remove_members`.
+     *(This used to be the other way round. Decision 0018 explains what
+     follows for the removed member's device.)*
    - new device of an existing member: decision 0013 replaces the silent
      add. Devices present when the user adds the account are added then;
      a device that shows up later stays pending until that user trusts it.
