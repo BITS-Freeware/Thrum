@@ -16,6 +16,7 @@ use crate::error::ApiError;
 use crate::routes::conversations::{
     blocked_among, conversation_info, group_too_large, lock_conversation, require_admin,
 };
+use crate::routes::requests;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -26,8 +27,9 @@ pub struct AddMembersBody {
 
 /// `POST /v1/conversations/{conversation_id}/members`: add users to the
 /// conversation. Admin only; a block between a newcomer and anyone in the
-/// group refuses the add. Adding someone the admin removed earlier lifts
-/// that removal.
+/// group refuses the add. Someone the admin is new to is asked first (see
+/// [`requests`]). Adding someone the admin removed earlier lifts that
+/// removal.
 pub async fn add_members(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -54,25 +56,28 @@ pub async fn add_members(
     // Check blocks, count and insert under the conversation's lock, so
     // overlapping adds and redemptions cannot pass the cap together or
     // bring in two people who block each other.
+    // People asked before hold their place, so accepting does not fail.
     let mut tx = state.db.begin().await?;
+    requests::lock_account(&mut tx, authed.user_id).await?;
     if !lock_conversation(&mut tx, &conversation_id).await? {
         return Err(ApiError::not_found());
     }
-    let current: Vec<i64> =
-        sqlx::query_scalar("SELECT user_id FROM conversation_members WHERE conversation_id = $1")
-            .bind(&conversation_id)
-            .fetch_all(&mut *tx)
-            .await?;
+    let current = requests::members_of(&mut tx, &conversation_id).await?;
+    let waiting = requests::waiting_for(&mut tx, &conversation_id).await?;
     let newcomers: Vec<i64> = added
         .iter()
         .copied()
         .filter(|id| !current.contains(id))
         .collect();
     blocked_among(&mut tx, &newcomers, &current).await?;
-    if group_too_large(state.cfg.max_group_members, current.len() + newcomers.len()) {
+    let places = newcomers.iter().filter(|id| !waiting.contains(id)).count();
+    if group_too_large(
+        state.cfg.max_group_members,
+        current.len() + waiting.len() + places,
+    ) {
         return Err(ApiError::bad_request("group_too_large"));
     }
-    for user_id in added {
+    for user_id in &newcomers {
         sqlx::query(
             "DELETE FROM conversation_removals WHERE conversation_id = $1 AND user_id = $2",
         )
@@ -80,22 +85,26 @@ pub async fn add_members(
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(crate::messages::INSERT_MEMBER)
-            .bind(&conversation_id)
-            .bind(user_id)
-            .bind(crate::accounts::now())
-            .execute(&mut *tx)
-            .await?;
     }
+    let asked = requests::add_or_ask(
+        &mut tx,
+        &state,
+        &conversation_id,
+        authed.user_id,
+        &newcomers,
+    )
+    .await?;
     tx.commit().await?;
+    requests::announce_requests(&state, &asked).await;
 
-    let info = conversation_info(&state, &conversation_id).await?;
+    let info = conversation_info(&state, &conversation_id, authed.user_id).await?;
     Ok((StatusCode::OK, Json(info)).into_response())
 }
 
 /// `DELETE /v1/conversations/{conversation_id}/members/{username}`: remove a
 /// member. Admin only; the admin cannot remove themselves, so a group never
-/// loses its admin through its own commands. Removing someone the admin
+/// loses its admin through its own commands. For someone who has not answered
+/// a request yet, this withdraws it. Removing someone the admin
 /// already removed answers `204` again.
 pub async fn remove_member(
     State(state): State<AppState>,
@@ -133,7 +142,8 @@ pub async fn remove_member(
             .execute(&mut *tx)
             .await?
             .rows_affected();
-    if removed == 0 {
+    let withdrawn = requests::forget(&mut tx, &conversation_id, user_id).await?;
+    if removed == 0 && !withdrawn {
         // Removing someone already removed succeeds again, so a client can
         // retry a removal whose answer it never saw.
         let recorded = sqlx::query_as::<_, (i64,)>(
@@ -169,5 +179,8 @@ pub async fn remove_member(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    if withdrawn {
+        requests::announce_requests(&state, &[user_id]).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }

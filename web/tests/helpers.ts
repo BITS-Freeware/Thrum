@@ -47,6 +47,11 @@ export async function openConversation(page: Page, label: string): Promise<void>
   // Click the conversation link directly (no "Chats" nav link in current UI)
   await page.getByRole("link", { name: label, exact: true }).click();
   await expect(page.getByRole("heading", { name: label }).first()).toBeVisible();
+  // Listed is not joined yet: wait until a member's device let this one in.
+  await expect(page.getByLabel("message text")).toBeVisible();
+  await expect(page.getByText(/^Waiting for another member's device/)).toHaveCount(0, {
+    timeout: 20_000,
+  });
 }
 
 /** Start a named group from the chat list and wait until its page shows. */
@@ -56,6 +61,13 @@ export async function createGroup(page: Page, name: string, members: string[]): 
   await page.getByLabel("Group name (optional)").fill(name);
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+}
+
+/** On an open chat list, wait for `from`'s request to join and accept it. */
+export async function accept(page: Page, from: string): Promise<void> {
+  await page
+    .getByRole("button", { name: `accept the request from ${from}` })
+    .click({ timeout: 20_000 });
 }
 
 /** Type a message on an open conversation and press Send. */

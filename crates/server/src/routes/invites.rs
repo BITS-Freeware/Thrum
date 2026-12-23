@@ -20,6 +20,7 @@ use crate::error::ApiError;
 use crate::routes::conversations::{
     blocked_among, conversation_info, group_too_large, lock_conversation, require_admin,
 };
+use crate::routes::requests;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -154,12 +155,10 @@ pub async fn redeem(
     if !lock_conversation(&mut tx, &conversation_id).await? {
         return Err(ApiError::not_found());
     }
-    let current: Vec<i64> =
-        sqlx::query_scalar("SELECT user_id FROM conversation_members WHERE conversation_id = $1")
-            .bind(&conversation_id)
-            .fetch_all(&mut *tx)
-            .await?;
-    if !current.contains(&authed.user_id) {
+    let current = requests::members_of(&mut tx, &conversation_id).await?;
+    let joins = !current.contains(&authed.user_id);
+    let mut answered = false;
+    if joins {
         blocked_among(&mut tx, &[authed.user_id], &current).await?;
         let removed = sqlx::query_as::<_, (i64,)>(
             "SELECT 1 FROM conversation_removals WHERE conversation_id = $1 AND user_id = $2",
@@ -171,7 +170,14 @@ pub async fn redeem(
         if removed.is_some() {
             return Err(ApiError::forbidden("removed"));
         }
-        if group_too_large(state.cfg.max_group_members, current.len() + 1) {
+        // Redeeming answers a request that was waiting; those of others hold
+        // their place.
+        answered = requests::forget(&mut tx, &conversation_id, authed.user_id).await?;
+        let waiting = requests::waiting_for(&mut tx, &conversation_id).await?;
+        if group_too_large(
+            state.cfg.max_group_members,
+            current.len() + waiting.len() + 1,
+        ) {
             return Err(ApiError::bad_request("group_too_large"));
         }
         let consumed = sqlx::query(
@@ -196,8 +202,14 @@ pub async fn redeem(
             .await?;
     }
     tx.commit().await?;
+    if answered {
+        requests::announce_requests(&state, &[authed.user_id]).await;
+    }
+    if joins {
+        requests::announce_newcomer(&state, &conversation_id, authed.user_id).await;
+    }
     Ok((
         StatusCode::OK,
-        Json(conversation_info(&state, &conversation_id).await?),
+        Json(conversation_info(&state, &conversation_id, authed.user_id).await?),
     ))
 }

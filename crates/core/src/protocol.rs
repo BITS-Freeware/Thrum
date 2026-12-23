@@ -39,6 +39,11 @@ pub enum ServerFrame {
     /// group state before acting waits for this and for its frames to be
     /// applied.
     CaughtUp,
+    /// Something changed on the server that no message says: a request to
+    /// join a conversation waits for the caller, or someone joined a
+    /// conversation of theirs and has no leaf in the group yet. The client
+    /// looks at its requests and syncs (decision 0026).
+    Changed,
 }
 
 /// Encode an opaque payload as standard base64.

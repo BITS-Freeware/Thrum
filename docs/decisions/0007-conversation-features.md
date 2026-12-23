@@ -28,6 +28,8 @@ modeling.
    its next sync. Revoking deletes the row; revoking an unknown token is
    still `204` so tokens cannot be probed. Handing the token to a new member
    is out of band and is the admin's responsibility.
+   *(Decision 0026: someone new to the admin is asked first, and becomes a
+   member only by accepting.)*
 3. **Blocking is one-sided but checked in both directions for new state.**
    `block` stores the blocker/blocked pair. Creating a conversation that
    contains users with a block between any pair fails with `403 blocked`,

@@ -305,12 +305,16 @@ is withdrawn, the entry stays with the reason.
   `groups::a_block_holds_in_both_directions_for_invites_and_adds` covers the
   blocker redeeming the blocked user's invite, and an admin adding either of
   them beside the other; `membership_races` covers the same at once.
+  `requests::a_block_made_since_the_request_refuses_the_answer` covers a
+  request that was waiting.
 
 ### P24. A conversation never exceeds the member cap
 
 - **Source**: docs/self-hosting.md:111; CHANGELOG.md (0.2.0, Added).
 - **Checked by**: `thrum-server` `groups::group_member_cap_is_enforced`
-  covers creation and direct adds.
+  covers creation and direct adds;
+  `requests::waiting_requests_are_capped_and_hold_their_place` covers
+  requests that wait.
 - **Could break under**: every path that adds a member; two joins at the
   same moment.
 
@@ -322,6 +326,20 @@ is withdrawn, the entry stays with the reason.
   `fetch_unknown_blob_is_not_found`.
 - **Could break under**: predictable ids; ids exposed in logs or error
   bodies.
+
+### P42. Someone new becomes a member only by accepting, and gets nothing of the conversation before
+
+- **Source**: decision 0026; docs/self-hosting.md; docs/threat-model.md,
+  network attacker.
+- **Checked by**: `thrum-server` `requests::*` (what a request shows, that
+  no message reaches the person asked, declining, withdrawing, blocks, the
+  caps, and who is new to whom) and
+  `membership_races::an_acceptance_and_a_redemption_at_once_respect_blocks`,
+  on both databases; `thrum-cli` `requests::*`; the web e2e tests "someone
+  new joins only after accepting, and reads what comes after" and "a request
+  can be declined, taken back, or answered with a block".
+- **Could break under**: a new path that adds a member; ownership passing to
+  another member.
 
 ## Delivery
 
@@ -548,8 +566,9 @@ that each limit is no wider than stated.
   (docs/threat-model.md:57-62).
 - **L5.** Client state is not encrypted at rest (docs/threat-model.md:80-82;
   decision 0006 choice 9).
-- **L6.** Any user can add any other user to a conversation without asking
-  (#17).
+- **L6.** Withdrawn: someone new is asked before they are added (P42, #17).
+  What remains is that a stranger can make a request appear, with their
+  username in it (decision 0026, Consequences).
 - **L7.** A leaked blob id lets anyone logged in fetch that ciphertext
   (decision 0008, Consequences).
 - **L8.** Against the operator, the web client protects only while the

@@ -37,7 +37,7 @@ the password, session tokens and invite tokens), the bytes of key packages,
 the server's own bookkeeping (commit epochs and insertion order), and what
 belongs to other people: a user is not told who blocked them.
 
-Format version 2 (2026-12-23) added key packages, uploads, removals,
+Format version 2 (2026-12-23) added key packages, uploads, removals, requests,
 invites, blocks, signature keys and delivery times. A test lists every
 column of the schema with its place in the export or the reason it is left
 out, and fails when a migration adds one it does not list.

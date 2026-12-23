@@ -112,6 +112,7 @@ async fn two_cli_clients_exchange_encrypted_messages() {
     let alice = register_and_login(&base, &dir, "alice", PASSWORD_A);
     let bob = register_and_login(&base, &dir, "bob", PASSWORD_B);
 
+    server.introduce().await;
     let conversation = create(&base, &alice, "bob");
 
     // Bob catches up: the welcome that joins him to the MLS group.
@@ -142,6 +143,7 @@ async fn added_member_cannot_read_earlier_messages() {
     let bob = register_and_login(&base, &dir, "bob", PASSWORD_B);
     let carol = register_and_login(&base, &dir, "carol", PASSWORD_C);
 
+    server.introduce().await;
     let conversation = create(&base, &alice, "bob");
     recv_until(&base, &bob, "joined", 4);
     send(&base, &alice, &conversation, "the first secret");
@@ -183,6 +185,7 @@ async fn removed_member_stops_receiving_messages() {
     let alice = register_and_login(&base, &dir, "alice", PASSWORD_A);
     let bob = register_and_login(&base, &dir, "bob", PASSWORD_B);
 
+    server.introduce().await;
     let conversation = create(&base, &alice, "bob");
     recv_until(&base, &bob, "joined", 4);
     send(&base, &alice, &conversation, "before removal");
@@ -223,6 +226,7 @@ async fn a_second_device_joins_existing_conversations() {
     let alice = register_and_login(&base, &dir, "alice", PASSWORD_A);
     let bob1 = register_and_login(&base, &dir, "bob", PASSWORD_B);
 
+    server.introduce().await;
     let conversation = create(&base, &alice, "bob");
     recv_until(&base, &bob1, "joined", 4);
 
@@ -319,6 +323,7 @@ async fn group_names_and_invite_links_flow() {
     let carol = register_and_login(&base, &dir, "carol", PASSWORD_C);
     let dave = register_and_login(&base, &dir, "dave", PASSWORD_D);
 
+    server.introduce().await;
     let conversation = create_named(&base, &alice, "bob", "crew");
     let joined = recv_until(&base, &bob, "joined", 4);
     assert!(joined.contains(&conversation), "joined line: {joined:?}");
@@ -400,6 +405,7 @@ async fn edits_deletes_and_read_receipts_flow() {
     let alice = register_and_login(&base, &dir, "alice", PASSWORD_A);
     let bob = register_and_login(&base, &dir, "bob", PASSWORD_B);
 
+    server.introduce().await;
     let conversation = create(&base, &alice, "bob");
     recv_until(&base, &bob, "joined", 4);
 
@@ -520,6 +526,9 @@ async fn blocking_stops_new_shared_conversations() {
     let out = run_as(&base, &alice, &["block", "--user", "bob"]);
     assert!(out.contains("blocked bob"), "block out: {out:?}");
 
+    assert_eq!(run_as(&base, &alice, &["blocks"]), "bob\n");
+    assert_eq!(run_as(&base, &bob, &["blocks"]), "");
+
     // Neither side can create a conversation containing both.
     let err = fail_as(&base, &alice, &["create", "--members", "bob"]);
     assert!(
@@ -535,6 +544,7 @@ async fn blocking_stops_new_shared_conversations() {
     // Lifting the block restores the path.
     let out = run_as(&base, &alice, &["unblock", "--user", "bob"]);
     assert!(out.contains("unblocked bob"), "unblock out: {out:?}");
+    server.introduce().await;
     let conversation = create(&base, &alice, "bob");
     assert!(!conversation.is_empty());
 }
@@ -547,6 +557,7 @@ async fn attachments_flow_end_to_end() {
     let alice = register_and_login(&base, &dir, "alice", PASSWORD_A);
     let bob = register_and_login(&base, &dir, "bob", PASSWORD_B);
 
+    server.introduce().await;
     let conversation = create(&base, &alice, "bob");
     recv_until(&base, &bob, "joined", 4);
 
@@ -649,6 +660,7 @@ async fn the_scan_finds_text_a_client_failed_to_encrypt() {
     let dir = state_dir();
     let alice = register_and_login(&base, &dir, "alice", PASSWORD_A);
     let _bob = register_and_login(&base, &dir, "bob", PASSWORD_B);
+    server.introduce().await;
     let conversation = create(&base, &alice, "bob");
     let session = thrum_cli::session::load(std::path::Path::new(&alice)).expect("session");
     let payload = encode_envelope(&Envelope::mls(b"not encrypted"));

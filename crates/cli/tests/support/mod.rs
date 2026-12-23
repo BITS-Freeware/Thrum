@@ -10,6 +10,8 @@ use axum::response::Response;
 use thrum_core::envelope::decode_envelope;
 use thrum_server::db::{Backend, backend_of};
 
+mod introduce;
+use introduce::introduce;
 #[path = "../../../server/tests/common/database.rs"]
 mod database;
 use database::{TestDatabase, test_database};
@@ -85,6 +87,11 @@ impl Server {
 }
 
 impl Server {
+    /// [`introduce`] the accounts registered so far.
+    pub async fn introduce(&self) {
+        introduce(&self.state.db).await;
+    }
+
     /// Fail if the server was ever sent any of `secrets`, or holds one. It
     /// looks at every request, because the server deletes a message once
     /// every device has it, and then at every value of every table. Within

@@ -44,6 +44,8 @@ export interface StoredConversation {
   id: string;
   members: string[];
   name: string | null;
+  /** People asked to join who have not answered, as the admin sees them. */
+  pending?: string[];
 }
 
 let databasePromise: Promise<IDBDatabase> | null = null;

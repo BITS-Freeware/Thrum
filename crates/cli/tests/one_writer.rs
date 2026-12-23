@@ -54,6 +54,7 @@ async fn a_send_waits_for_a_running_recv_on_the_same_device() {
     };
     let alice = login("alice");
     let bob = login("bob");
+    server.introduce().await;
     let out = expect_ok(
         &run_cli(&[
             "--server",

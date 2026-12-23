@@ -82,6 +82,7 @@ async fn a_relabeled_message_is_dropped() {
     let (alice, _, _) = user(&client, dir.path(), "alice").await;
     let (bob, _, bob_path) = user(&client, dir.path(), "bob").await;
     let (carol, _, _) = user(&client, dir.path(), "carol").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into(), "carol".into()], "")
         .await
@@ -130,6 +131,7 @@ async fn a_welcome_from_another_conversation_cannot_take_over_a_group() {
     let invite = alice.create_invite(&conv_c).await.expect("invite");
     assert_eq!(bob.join(&invite).await.expect("join"), conv_c);
 
+    server.introduce().await;
     let conv_m = mallory
         .create_conversation(&["bob".into()], "")
         .await
@@ -194,6 +196,7 @@ async fn a_removal_the_server_refuses_sends_no_commit() {
     let (alice, _, _) = user(&client, dir.path(), "alice").await;
     let (bob, _, _) = user(&client, dir.path(), "bob").await;
     let (carol, _, _) = user(&client, dir.path(), "carol").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into(), "carol".into()], "")
         .await
@@ -225,6 +228,7 @@ async fn a_removal_reaches_the_other_members() {
     let (alice, _, _) = user(&client, dir.path(), "alice").await;
     let (bob, _, _) = user(&client, dir.path(), "bob").await;
     let (carol, _, _) = user(&client, dir.path(), "carol").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into(), "carol".into()], "")
         .await

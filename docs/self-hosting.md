@@ -146,11 +146,18 @@ startup with an error naming the variable (exit status 2).
 | `THRUM_KEY_PACKAGE_FETCH_PER_CALLER_DEVICE_PER_MINUTE` | `10` | Key-package fetches of one device by one user per minute |
 | `THRUM_KEY_PACKAGE_FETCH_PER_DEVICE_PER_MINUTE` | `60` | Key-package fetches of one device per minute, from everyone together. Past this, fetches get the device's last-resort package and its one-time stock is left alone |
 | `THRUM_KEY_PACKAGE_MAX_PER_DEVICE` | `100` | One-time key packages stored per device (`0` is unlimited). One last-resort package is extra and is not deleted |
-| `THRUM_MAX_GROUP_MEMBERS` | `50` | Members per conversation, including the creator (`0` is unlimited). Holds for creating, adding and invites |
+| `THRUM_MAX_GROUP_MEMBERS` | `50` | Members per conversation, including the creator (`0` is unlimited). Holds for creating, adding and invites. A request nobody has answered counts |
+| `THRUM_MAX_WAITING_REQUESTS_PER_ACCOUNT` | `100` | People one account can have asked to join its conversations who have not answered (`0` is unlimited). Past it, asking someone new answers `400 too_many_requests_waiting` |
 | `THRUM_MAX_DEVICES_PER_ACCOUNT` | `20` | Signed-in devices per account (`0` is unlimited). Login answers `409 too_many_devices` at the cap; logging out or revoking a device makes room |
 | `THRUM_MESSAGES_PER_DEVICE_PER_MINUTE` | `120` | Messages one device may send per minute |
 | `THRUM_QUEUED_BYTES_PER_ACCOUNT` | `104857600` | Bytes of an account's sent messages that some device has not received yet (100 MiB, `0` is unlimited). A send past it answers `429 queue_full` until devices catch up or the queue expires |
 | `THRUM_SOURCE_URL` | the Thrum repository | Link the web client shows for this server's source (AGPL) |
+
+A user who adds someone new to them only asks: that person sees who
+asks, and becomes a member by accepting. Until then the server delivers
+nothing of the conversation to them. Two people who share a
+conversation that one of them runs are not new to each other (decision
+0026).
 
 New invites expire after 7 days and can be redeemed once. A create
 request can set `ttl_seconds` or `max_uses` to `0` for no expiry or

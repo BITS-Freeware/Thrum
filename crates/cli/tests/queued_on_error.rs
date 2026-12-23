@@ -60,6 +60,7 @@ async fn a_welcome_that_hit_a_network_error_stays_queued() {
     let (alice_session, alice_path) = user(&client, dir.path(), "alice").await;
     let (bob_session, bob_path) = user(&client, dir.path(), "bob").await;
     let alice = Chat::open(client.clone(), alice_session, &alice_path).expect("alice");
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await

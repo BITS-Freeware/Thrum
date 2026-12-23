@@ -193,6 +193,30 @@ form {
   background: var(--panel);
 }
 
+.members li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.3rem 0;
+}
+
+.members li span {
+  flex: 1;
+  min-width: 12rem;
+}
+
+.hint {
+  margin: 0.5rem 0 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .details-link {
   font-size: 0.8rem;
   padding: 0.3rem 0.6rem;

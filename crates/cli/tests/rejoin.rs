@@ -77,6 +77,7 @@ async fn a_device_that_refuses_a_late_welcome_is_welcomed_again() {
     let (alice, _) = user(&client, dir.path(), "alice").await;
     let (bob, _) = user(&client, dir.path(), "bob").await;
     let (carol, carol_session) = user(&client, dir.path(), "carol").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await
@@ -141,6 +142,7 @@ async fn a_device_that_refuses_a_late_commit_is_welcomed_again() {
     let (alice, _) = user(&client, dir.path(), "alice").await;
     let (bob, _) = user(&client, dir.path(), "bob").await;
     let (_dave, _) = user(&client, dir.path(), "dave").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await
@@ -187,6 +189,7 @@ async fn a_device_left_behind_by_a_missed_commit_is_welcomed_again() {
     let alice_path = dir.path().join("alice.json");
     let (laptop, laptop_session) = user(&client, dir.path(), "bob").await;
     let (phone, _) = device(&client, dir.path(), "bob", "phone").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await
@@ -298,6 +301,7 @@ async fn more_requests_than_one_commit_may_answer_take_two_syncs() {
                 .0,
         );
     }
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await

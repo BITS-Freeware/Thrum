@@ -1,5 +1,6 @@
 //! HTTP calls to the Thrum server.
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::session::Session;
@@ -9,6 +10,26 @@ use crate::session::Session;
 pub struct KeyPackageStock {
     pub count: i64,
     pub last_resort: bool,
+}
+
+/// Who is in a conversation and who has been asked, as its admin sees it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Membership {
+    pub id: String,
+    pub members: Vec<String>,
+    /// People asked to join who have not answered.
+    #[serde(default)]
+    pub pending: Vec<String>,
+}
+
+/// Someone new asks the caller to join a conversation (decision 0026).
+#[derive(Debug, Clone, Deserialize)]
+pub struct JoinRequest {
+    pub conversation_id: String,
+    /// Username of the person who asks.
+    pub from: String,
+    /// How many members the conversation has now.
+    pub members: u64,
 }
 
 /// A thin client over the server's HTTPS JSON API.
@@ -144,13 +165,14 @@ impl Client {
             .ok_or_else(|| "server sent no conversation id".to_string())
     }
 
-    /// Create a conversation; returns the id and the full member list.
+    /// Create a conversation. People the caller is new to are asked first
+    /// and are in `pending` until they accept (decision 0026).
     pub async fn create_conversation_with_members(
         &self,
         token: &str,
         members: &[String],
         name: &str,
-    ) -> Result<(String, Vec<String>), String> {
+    ) -> Result<Membership, String> {
         let response = self
             .http
             .post(self.endpoint(&["v1", "conversations"])?)
@@ -159,24 +181,58 @@ impl Client {
             .send()
             .await
             .map_err(|error| format!("request failed: {error}"))?;
-        let response = Self::checked(response).await?;
-        let body: Value = response
+        Self::membership(response).await
+    }
+
+    /// Read a conversation from a response.
+    async fn membership(response: reqwest::Response) -> Result<Membership, String> {
+        Self::checked(response)
+            .await?
             .json()
             .await
-            .map_err(|error| format!("bad conversation response: {error}"))?;
-        let id = body["id"]
-            .as_str()
-            .ok_or("server sent no conversation id")?
-            .to_string();
-        let members = body["members"]
-            .as_array()
-            .map(|list| {
-                list.iter()
-                    .filter_map(|member| member.as_str().map(str::to_string))
-                    .collect()
-            })
-            .ok_or("server sent no member list")?;
-        Ok((id, members))
+            .map_err(|error| format!("bad conversation response: {error}"))
+    }
+
+    /// The requests to join a conversation that wait for the caller.
+    pub async fn requests(&self, token: &str) -> Result<Vec<JoinRequest>, String> {
+        let response = self
+            .http
+            .get(self.endpoint(&["v1", "requests"])?)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|error| format!("request failed: {error}"))?;
+        Self::checked(response)
+            .await?
+            .json()
+            .await
+            .map_err(|error| format!("bad request list: {error}"))
+    }
+
+    /// Accept a request to join a conversation.
+    pub async fn accept_request(&self, token: &str, conversation_id: &str) -> Result<(), String> {
+        self.answer_request(token, conversation_id, "accept").await
+    }
+
+    /// Turn down a request to join a conversation.
+    pub async fn decline_request(&self, token: &str, conversation_id: &str) -> Result<(), String> {
+        self.answer_request(token, conversation_id, "decline").await
+    }
+
+    async fn answer_request(
+        &self,
+        token: &str,
+        conversation_id: &str,
+        answer: &str,
+    ) -> Result<(), String> {
+        let response = self
+            .http
+            .post(self.endpoint(&["v1", "requests", conversation_id, answer])?)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|error| format!("request failed: {error}"))?;
+        Self::checked(response).await.map(|_| ())
     }
 
     /// The group epoch the server knows for one of the caller's
@@ -305,13 +361,14 @@ impl Client {
             .unwrap_or_default())
     }
 
-    /// Add members to a conversation; returns the new member list.
+    /// Add members to a conversation. People the caller is new to are asked
+    /// first, as when creating one.
     pub async fn add_members(
         &self,
         token: &str,
         conversation_id: &str,
         members: &[String],
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Membership, String> {
         let response = self
             .http
             .post(self.endpoint(&["v1", "conversations", conversation_id, "members"])?)
@@ -320,19 +377,7 @@ impl Client {
             .send()
             .await
             .map_err(|error| format!("request failed: {error}"))?;
-        let response = Self::checked(response).await?;
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|error| format!("bad member response: {error}"))?;
-        Ok(body["members"]
-            .as_array()
-            .map(|list| {
-                list.iter()
-                    .filter_map(|member| member.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default())
+        Self::membership(response).await
     }
 
     /// Remove a member from a conversation.
@@ -803,6 +848,27 @@ impl Client {
             .await
             .map_err(|error| format!("request failed: {error}"))?;
         Self::checked(response).await.map(|_| ())
+    }
+
+    /// The usernames the caller blocks.
+    pub async fn blocks(&self, token: &str) -> Result<Vec<String>, String> {
+        #[derive(Deserialize)]
+        struct Block {
+            username: String,
+        }
+        let response = self
+            .http
+            .get(self.endpoint(&["v1", "blocks"])?)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|error| format!("request failed: {error}"))?;
+        let blocks: Vec<Block> = Self::checked(response)
+            .await?
+            .json()
+            .await
+            .map_err(|error| format!("bad block list: {error}"))?;
+        Ok(blocks.into_iter().map(|block| block.username).collect())
     }
 
     /// Upload an encrypted attachment blob under a client-chosen id.

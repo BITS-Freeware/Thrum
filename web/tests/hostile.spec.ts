@@ -4,7 +4,7 @@
 
 import { expect, test, type Page } from "@playwright/test";
 
-import { PASSWORD, createGroup, openConversation, register, send } from "./helpers";
+import { PASSWORD, accept, createGroup, openConversation, register, send } from "./helpers";
 
 type Crafted = { app?: Record<string, unknown>; file?: { claimedSize?: number; claimedSha256?: string } };
 
@@ -79,6 +79,7 @@ test("a member cannot edit or delete another member's message", async ({ browser
   await register(olga, "olga");
   await register(mallet, "mallet");
   await createGroup(olga, "tamper", ["mallet"]);
+  await accept(mallet, "olga");
   await openConversationWhenListed(mallet, "tamper");
   await send(olga, "what olga said");
   await expect(mallet.getByText("what olga said")).toBeVisible({ timeout: 20_000 });
@@ -113,6 +114,7 @@ test("an attachment that is not what its sender declared is not saved", async ({
   await register(petra, "petra");
   await register(quill, "quill");
   await createGroup(petra, "files", ["quill"]);
+  await accept(quill, "petra");
   await openConversationWhenListed(quill, "files");
 
   await sendCrafted(quill, "files", {
@@ -144,6 +146,7 @@ test("a message delivered twice shows once, and its sender's next one arrives", 
   await register(rhea, "rhea");
   await register(sven, "sven");
   await createGroup(rhea, "twice", ["sven"]);
+  await accept(sven, "rhea");
   await openConversationWhenListed(sven, "twice");
 
   // The same ciphertext again, as a relay could replay it.
@@ -174,6 +177,7 @@ test("a new device of an account waits for approval, and then shares its message
   await register(tess, "tess");
   await register(uwe, "uwe");
   await createGroup(tess, "devices", ["uwe"]);
+  await accept(uwe, "tess");
   await openConversationWhenListed(uwe, "devices");
   await send(tess, "from the first device");
   await expect(uwe.getByText("from the first device")).toBeVisible({ timeout: 20_000 });
@@ -254,6 +258,7 @@ test("a key package of another device than the one asked for is not added", asyn
     if (message.text().includes("not adding")) refused.push(message.text());
   });
   await createGroup(vera, "swapped", ["walt"]);
+  await accept(walt, "vera");
   await expect.poll(() => refused.length, { timeout: 20_000 }).toBeGreaterThan(0);
   expect(swapped).toBeGreaterThan(0);
   expect(refused[0]).toContain("walt#");
@@ -309,6 +314,7 @@ test("a message pushed ahead of the welcome it needs is read after it", async ({
   await register(yara, "yara");
   await register(zeno, "zeno");
   await createGroup(yara, "overtaken", ["zeno"]);
+  await accept(zeno, "yara");
   await send(yara, "first words");
 
   await openConversationWhenListed(zeno, "overtaken");
@@ -324,6 +330,7 @@ test("payloads that lead nowhere are dealt with once", async ({ browser }) => {
   await register(abel, "abel");
   await register(bela, "bela");
   await createGroup(abel, "junk", ["bela"]);
+  await accept(bela, "abel");
   await openConversationWhenListed(bela, "junk");
   let downloads = 0;
   bela.on("request", (request) => {

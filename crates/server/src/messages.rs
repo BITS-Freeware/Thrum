@@ -19,17 +19,15 @@ pub(crate) const INSERT_MEMBER: &str = "INSERT INTO conversation_members \
      FROM conversation_members WHERE conversation_id = $1)) \
      ON CONFLICT DO NOTHING";
 
-/// Create a conversation with `creator_id` (its admin) and every listed
-/// member user id. Returns the conversation id.
-pub async fn create_conversation(
-    db: &AnyPool,
+/// Store a new conversation with `creator_id` as its admin and only member.
+/// Returns the conversation id.
+pub(crate) async fn create_conversation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     creator_id: i64,
-    member_ids: &[i64],
     name: &str,
 ) -> Result<String, sqlx::Error> {
     let conversation_id = Uuid::new_v4().to_string();
     let started_at = now();
-    let mut tx = db.begin().await?;
     sqlx::query(
         "INSERT INTO conversations (id, created_at, name, owner_user_id) VALUES ($1, $2, $3, $4)",
     )
@@ -37,17 +35,14 @@ pub async fn create_conversation(
     .bind(started_at)
     .bind(name)
     .bind(creator_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    for user_id in std::iter::once(creator_id).chain(member_ids.iter().copied()) {
-        sqlx::query(crate::messages::INSERT_MEMBER)
-            .bind(&conversation_id)
-            .bind(user_id)
-            .bind(started_at)
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
+    sqlx::query(INSERT_MEMBER)
+        .bind(&conversation_id)
+        .bind(creator_id)
+        .bind(started_at)
+        .execute(&mut **tx)
+        .await?;
     Ok(conversation_id)
 }
 

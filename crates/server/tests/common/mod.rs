@@ -190,6 +190,22 @@ pub async fn register(app: &TestApp, username: &str, password: &str) -> Value {
     response.json().await.expect("register body")
 }
 
+/// Accept every request to join a conversation that waits for an answer, as
+/// the people asked would (decision 0026). Tests about something else call
+/// it after they create or add.
+pub async fn accept_requests(app: &TestApp) {
+    let waiting: Vec<(String, i64)> =
+        sqlx::query_as("SELECT conversation_id, user_id FROM conversation_requests")
+            .fetch_all(&app.state.db)
+            .await
+            .expect("requests");
+    for (conversation_id, user_id) in waiting {
+        thrum_server::routes::requests::accept_for(&app.state, &conversation_id, user_id)
+            .await
+            .expect("accept");
+    }
+}
+
 /// Log in; the test fails if the server does not answer 200.
 pub async fn login(app: &TestApp, username: &str, password: &str, label: &str) -> Value {
     let response = app

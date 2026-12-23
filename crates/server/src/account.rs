@@ -234,6 +234,30 @@ async fn export_records(
     })
     .collect();
 
+    // Requests to join a conversation, waiting for this account or made by
+    // it (decision 0026).
+    let requests: Vec<serde_json::Value> = sqlx::query(
+        "SELECT r.conversation_id, r.requested_at, asked.username AS asked, asker.username AS asker
+         FROM conversation_requests r
+         JOIN users asked ON asked.id = r.user_id
+         JOIN users asker ON asker.id = r.requested_by
+         WHERE r.user_id = $1 OR r.requested_by = $1
+         ORDER BY r.requested_at, r.conversation_id, asked.username",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(|r| {
+        json!({
+            "conversation_id": r.get::<String, _>("conversation_id"),
+            "from": r.get::<String, _>("asker"),
+            "to": r.get::<String, _>("asked"),
+            "requested_at": r.get::<i64, _>("requested_at"),
+        })
+    })
+    .collect();
+
     let invites: Vec<serde_json::Value> = sqlx::query(
         "SELECT id, conversation_id, created_at, expires_at, revoked_at, max_uses, use_count
          FROM invites WHERE created_by = $1 ORDER BY created_at, id",
@@ -309,6 +333,7 @@ async fn export_records(
             "key_package_uploads": key_package_uploads,
             "conversations": conversations,
             "removals": removals,
+            "requests": requests,
             "invites": invites,
             "blocks": blocks,
             "blobs": blobs,

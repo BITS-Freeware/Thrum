@@ -17,6 +17,7 @@ use crate::auth;
 use crate::error::ApiError;
 use crate::frames::encode_payload;
 use crate::messages::{self, CommitExtras, MlsEpoch};
+use crate::routes::requests;
 use crate::state::AppState;
 
 /// Longest group name a server accepts.
@@ -38,6 +39,9 @@ pub struct ConversationInfo {
     /// Username of the conversation admin (the creator).
     pub admin: String,
     pub members: Vec<String>,
+    /// People asked to join who have not answered (decision 0026). Only the
+    /// admin sees them.
+    pub pending: Vec<String>,
     /// The group's epoch as far as the server knows it: the one after the
     /// last commit it took with `commit_epoch` (decision 0018), or `None`
     /// before the first. A device whose group is behind it has missed
@@ -49,8 +53,9 @@ pub struct ConversationInfo {
 }
 
 /// `POST /v1/conversations`: create a conversation with the caller as its
-/// admin and the listed members. A block between any two of them refuses
-/// the creation.
+/// admin and the listed members. Those the caller is new to are asked
+/// first (see [`requests`]). A block between any two of them refuses the
+/// creation.
 pub async fn create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -85,11 +90,22 @@ pub async fn create(
     if group_too_large(state.cfg.max_group_members, member_ids.len() + 1) {
         return Err(ApiError::bad_request("group_too_large"));
     }
-    let conversation_id =
-        messages::create_conversation(&state.db, authed.user_id, &member_ids, &name).await?;
+    let mut tx = state.db.begin().await?;
+    requests::lock_account(&mut tx, authed.user_id).await?;
+    let conversation_id = messages::create_conversation(&mut tx, authed.user_id, &name).await?;
+    let asked = requests::add_or_ask(
+        &mut tx,
+        &state,
+        &conversation_id,
+        authed.user_id,
+        &member_ids,
+    )
+    .await?;
+    tx.commit().await?;
+    requests::announce_requests(&state, &asked).await;
     Ok((
         StatusCode::CREATED,
-        Json(conversation_info(&state, &conversation_id).await?),
+        Json(conversation_info(&state, &conversation_id, authed.user_id).await?),
     ))
 }
 
@@ -109,7 +125,9 @@ pub async fn rename(
         .bind(&conversation_id)
         .execute(&state.db)
         .await?;
-    Ok(Json(conversation_info(&state, &conversation_id).await?))
+    Ok(Json(
+        conversation_info(&state, &conversation_id, authed.user_id).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,7 +149,7 @@ pub async fn list(
     .await?;
     let mut out = Vec::with_capacity(ids.len());
     for (conversation_id,) in ids {
-        out.push(conversation_info(&state, &conversation_id).await?);
+        out.push(conversation_info(&state, &conversation_id, authed.user_id).await?);
     }
     Ok(Json(out))
 }
@@ -366,10 +384,12 @@ pub(crate) async fn require_admin(
     }
 }
 
-/// One conversation's full info: name, admin, sorted member usernames.
+/// One conversation's full info as `viewer_id` sees it: name, admin, sorted
+/// member usernames.
 pub(crate) async fn conversation_info(
     state: &AppState,
     conversation_id: &str,
+    viewer_id: i64,
 ) -> Result<ConversationInfo, ApiError> {
     let (name, owner_id, epoch) = sqlx::query_as::<_, (String, Option<i64>, Option<i64>)>(
         "SELECT name, owner_user_id, commit_epoch FROM conversations WHERE id = $1",
@@ -390,6 +410,17 @@ pub(crate) async fn conversation_info(
         None => String::new(),
     };
     let members = conversation_members(&state.db, conversation_id).await?;
+    let pending = if owner_id == Some(viewer_id) {
+        sqlx::query_scalar(
+            "SELECT u.username FROM conversation_requests r JOIN users u ON u.id = r.user_id
+             WHERE r.conversation_id = $1 ORDER BY u.username",
+        )
+        .bind(conversation_id)
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        Vec::new()
+    };
     let rejoin = sqlx::query_as::<_, (String,)>(
         "SELECT r.device_id FROM rejoin_requests r
          JOIN devices d ON d.id = r.device_id
@@ -409,6 +440,7 @@ pub(crate) async fn conversation_info(
         name,
         admin,
         members,
+        pending,
         epoch,
         rejoin,
     })

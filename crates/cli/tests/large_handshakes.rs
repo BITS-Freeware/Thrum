@@ -82,6 +82,7 @@ async fn commits_and_welcomes_past_the_message_limit_go_as_blobs() {
     let bob = Chat::open(client.clone(), bob_session, &bob_path).expect("bob");
     let carol = Chat::open(client.clone(), carol_session, &carol_path).expect("carol");
 
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await
@@ -142,6 +143,7 @@ async fn a_blob_that_does_not_match_its_digest_is_dropped_without_blocking() {
     let alice = Chat::open(client.clone(), alice_session, &alice_path).expect("alice");
     let bob = Chat::open(client.clone(), bob_session, &bob_path).expect("bob");
 
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await
@@ -201,6 +203,7 @@ async fn a_blob_named_by_many_messages_is_downloaded_once() {
     let (bob_session, bob_path) = user(&client, dir.path(), "bob").await;
     let alice = Chat::open(client.clone(), alice_session.clone(), &alice_path).expect("alice");
     let bob = Chat::open(client.clone(), bob_session, &bob_path).expect("bob");
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await
@@ -246,6 +249,7 @@ async fn a_blob_still_being_stored_is_waited_for() {
     let (bob_session, bob_path) = user(&client, dir.path(), "bob").await;
     let alice = Chat::open(client.clone(), alice_session, &alice_path).expect("alice");
     let bob = Chat::open(client.clone(), bob_session, &bob_path).expect("bob");
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await

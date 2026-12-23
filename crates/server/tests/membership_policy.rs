@@ -6,7 +6,7 @@ mod common;
 use std::time::Duration;
 
 use base64::Engine as _;
-use common::{TestApp, login, register};
+use common::{TestApp, accept_requests, login, register};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use thrum_core::protocol::{ClientFrame, ServerFrame};
@@ -36,6 +36,7 @@ async fn create(app: &TestApp, token: &str, members: &[&str]) -> reqwest::Respon
 async fn conversation(app: &TestApp, token: &str, members: &[&str]) -> String {
     let response = create(app, token, members).await;
     assert_eq!(response.status(), 201);
+    accept_requests(app).await;
     response.json::<Value>().await.unwrap()["id"]
         .as_str()
         .unwrap()
@@ -175,6 +176,7 @@ async fn a_removed_member_cannot_rejoin_by_invite() {
     assert_eq!(redeem(&app, tok(&bob), &token).await.status(), 403);
     assert_eq!(members(&app, tok(&alice), &conv).await, ["alice"]);
     assert_eq!(add(&app, tok(&alice), &conv, &["bob"]).await.status(), 200);
+    accept_requests(&app).await;
     assert_eq!(members(&app, tok(&alice), &conv).await, ["alice", "bob"]);
 }
 
@@ -192,6 +194,7 @@ async fn an_export_holds_only_the_callers_own_traffic() {
         add(&app, tok(&alice), &conv, &["carol"]).await.status(),
         200
     );
+    accept_requests(&app).await;
     let after = send(&app, tok(&alice), &conv, b"for bob and carol").await;
     let own = send(&app, tok(&carol), &conv, b"from carol").await;
 
