@@ -163,6 +163,8 @@ async fn a_welcome_from_another_conversation_cannot_take_over_a_group() {
     bob.send_text(&conv_c, "the safe code is 4711")
         .await
         .expect("bob send");
+    // Taken before alice reads it: the server deletes what it delivered.
+    let sent = last_sent_payload(&client, &bob_session.token, "bob").await;
     let lines = drain(&alice).await;
     assert!(
         lines
@@ -170,7 +172,6 @@ async fn a_welcome_from_another_conversation_cannot_take_over_a_group() {
             .any(|line| line == "bob: the safe code is 4711"),
         "alice cannot read bob: {lines:?}"
     );
-    let sent = last_sent_payload(&client, &bob_session.token, "bob").await;
     let mls = decode_envelope(&sent).and_then(|e| e.data()).unwrap();
     let mut roster = ServerRoster::new();
     roster.add_device(fake_alice.identity(), None);
