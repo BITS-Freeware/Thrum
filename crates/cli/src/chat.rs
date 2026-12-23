@@ -74,6 +74,9 @@ pub struct Chat {
     _lock: DeviceLock,
 }
 
+/// What to do when nobody answers a request to be welcomed again.
+const RESTART_HINT: &str = " (if nobody can, the admin can run `thrum restart`)";
+
 /// How many times one process leaves a live message from a later epoch
 /// queued before it gives up on it. Live frames can overtake each other,
 /// but catch-up comes in the order the server stored the messages, so a
@@ -466,6 +469,15 @@ impl Chat {
     /// The MLS half of a removal: build the commit, send it, merge locally.
     async fn remove_member_mls(&self, conversation_id: &str, username: &str) -> Result<(), String> {
         self.catch_up().await?;
+        if !self
+            .crypto
+            .has_group(conversation_id)
+            .map_err(|error| error.to_string())?
+        {
+            // This device has no group to remove them from. A member that
+            // has one does it at its next sync.
+            return Ok(());
+        }
         let roster = self
             .crypto
             .group_members(conversation_id)
@@ -773,13 +785,19 @@ impl Chat {
 
     /// The line shown when this device asked to be welcomed again.
     fn rejoin_note(conversation_id: &str) -> String {
-        format!("left {conversation_id} after refusing a change; asked to be welcomed again")
+        format!(
+            "left {conversation_id} after refusing a change; asked to be welcomed again\
+             {RESTART_HINT}"
+        )
     }
 
     /// The line shown when this device found its group behind and asked
     /// to be welcomed again.
     fn behind_note(conversation_id: &str) -> String {
-        format!("left {conversation_id} after missing a change; asked to be welcomed again")
+        format!(
+            "left {conversation_id} after missing a change; asked to be welcomed again\
+             {RESTART_HINT}"
+        )
     }
 
     /// Whether this device's group for a conversation is behind `known`,
@@ -845,25 +863,77 @@ impl Chat {
                     return Ok(true);
                 }
                 Ok(None) => {
-                    self.crypto
-                        .discard_commit(conversation_id)
-                        .map_err(|error| error.to_string())?;
-                    self.persist()?;
+                    self.drop_staged(conversation_id, pending).await?;
                     return Ok(false);
                 }
                 Err(error) if error.starts_with("request failed") => last_error = error,
                 Err(error) => {
                     // The server answered and refused it for good (not a
                     // member any more, rate limit, ...): nobody else has it.
-                    self.crypto
-                        .discard_commit(conversation_id)
-                        .map_err(|error| error.to_string())?;
-                    self.persist()?;
+                    self.drop_staged(conversation_id, pending).await?;
                     return Err(error);
                 }
             }
         }
         Err(last_error)
+    }
+
+    /// Drop a staged commit the server refused. The group stays in its
+    /// epoch, unless the commit was a restart: then only this device is in
+    /// that group, so it goes too, and the device asks the others.
+    async fn drop_staged(
+        &self,
+        conversation_id: &str,
+        pending: &thrum_core::mls::PendingCommit,
+    ) -> Result<(), String> {
+        self.crypto
+            .discard_commit(conversation_id)
+            .map_err(|error| error.to_string())?;
+        if pending.is_restart() {
+            return self.ask_to_rejoin(conversation_id).await;
+        }
+        self.persist()
+    }
+
+    /// Start a conversation's encryption group over (decision 0027), for
+    /// when every device has dropped it and nobody is left to welcome the
+    /// others back. Admin only, enforced by the server. This device makes a
+    /// new group and adds the current members' devices to it. Those that were
+    /// in the group before need no new approval.
+    pub async fn restart(&self, conversation_id: &str) -> Result<SyncReport, String> {
+        // What is still queued can only be read in the group there was.
+        self.catch_up().await?;
+        let state = self
+            .client
+            .group_state(&self.session.token, conversation_id)
+            .await?
+            .ok_or("you are not in this conversation")?;
+        if !state.admin.eq_ignore_ascii_case(&self.session.username) {
+            return Err(format!("only the admin, {}, can restart it", state.admin));
+        }
+        if let Some(name) = &state.last_commit_by
+            && !name.eq_ignore_ascii_case(&self.session.username)
+        {
+            crate::errln!("note: the last change to the group came from {name}");
+        }
+        let (pending, former) = self
+            .crypto
+            .stage_restart(conversation_id, state.epoch)
+            .map_err(|error| error.to_string())?;
+        {
+            let mut store = self.store.lock().expect("store lock");
+            for identity in &former {
+                store.trust(identity);
+            }
+        }
+        if !self.send_staged(conversation_id, &pending).await? {
+            return Err(
+                "another of your devices restarted it first; this one asked to be let in"
+                    .to_string(),
+            );
+        }
+        self.sync_group(conversation_id, &state.members, &HashSet::new())
+            .await
     }
 
     /// Send a staged commit together with its welcome. The bytes of each
@@ -1419,21 +1489,16 @@ impl Chat {
         };
         match envelope {
             Envelope::Welcome { .. } => {
-                // A device that holds a group for this conversation asks
-                // which epoch the server knows: if its group is behind, it
-                // was removed and is being added again (decision 0018).
-                let server_epoch = if self
-                    .crypto
-                    .has_group(conversation_id)
-                    .map_err(|error| error.to_string())?
-                {
-                    self.client
-                        .conversation_epoch(&self.session.token, conversation_id)
-                        .await
-                        .map_err(|error| format!("welcome not applied yet: {error}"))?
-                } else {
-                    None
-                };
+                // The epoch the server knows says whether this welcome leads
+                // to the conversation's group as it is now, and whether a
+                // group this device holds is behind it: then it was removed
+                // and is being added again (decision 0018), or the
+                // conversation was restarted (decision 0027).
+                let server_epoch = self
+                    .client
+                    .conversation_epoch(&self.session.token, conversation_id)
+                    .await
+                    .map_err(|error| format!("welcome not applied yet: {error}"))?;
                 let mut outcome = Err(thrum_core::mls::MlsError::NoGroup);
                 for refresh in [false, true] {
                     let roster = self

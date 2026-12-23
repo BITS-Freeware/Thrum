@@ -22,6 +22,20 @@ pub struct Membership {
     pub pending: Vec<String>,
 }
 
+/// What the server knows about a conversation's group.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GroupState {
+    pub id: String,
+    /// Username of the admin.
+    pub admin: String,
+    pub members: Vec<String>,
+    /// The epoch after the last commit the server took (decision 0018).
+    pub epoch: Option<u64>,
+    /// Who sent that commit.
+    #[serde(default)]
+    pub last_commit_by: Option<String>,
+}
+
 /// Someone new asks the caller to join a conversation (decision 0026).
 #[derive(Debug, Clone, Deserialize)]
 pub struct JoinRequest {
@@ -233,6 +247,28 @@ impl Client {
             .await
             .map_err(|error| format!("request failed: {error}"))?;
         Self::checked(response).await.map(|_| ())
+    }
+
+    /// What the server knows about the group of one of the caller's
+    /// conversations; `None` when the caller is not in it.
+    pub async fn group_state(
+        &self,
+        token: &str,
+        conversation_id: &str,
+    ) -> Result<Option<GroupState>, String> {
+        let response = self
+            .http
+            .get(self.endpoint(&["v1", "conversations"])?)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|error| format!("request failed: {error}"))?;
+        let list: Vec<GroupState> = Self::checked(response)
+            .await?
+            .json()
+            .await
+            .map_err(|error| format!("bad conversation list: {error}"))?;
+        Ok(list.into_iter().find(|entry| entry.id == conversation_id))
     }
 
     /// The group epoch the server knows for one of the caller's

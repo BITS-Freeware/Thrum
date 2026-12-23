@@ -47,6 +47,9 @@ pub struct ConversationInfo {
     /// before the first. A device whose group is behind it has missed
     /// commits, for example because it was removed and added again.
     pub epoch: Option<i64>,
+    /// Username of whoever sent that commit, or `None` when it is not known
+    /// or their account is gone.
+    pub last_commit_by: Option<String>,
     /// Active devices of members that asked to be welcomed again, oldest
     /// request first (decision 0020).
     pub rejoin: Vec<String>,
@@ -391,13 +394,16 @@ pub(crate) async fn conversation_info(
     conversation_id: &str,
     viewer_id: i64,
 ) -> Result<ConversationInfo, ApiError> {
-    let (name, owner_id, epoch) = sqlx::query_as::<_, (String, Option<i64>, Option<i64>)>(
-        "SELECT name, owner_user_id, commit_epoch FROM conversations WHERE id = $1",
-    )
-    .bind(conversation_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(ApiError::not_found)?;
+    let (name, owner_id, epoch, last_commit_by) =
+        sqlx::query_as::<_, (String, Option<i64>, Option<i64>, Option<String>)>(
+            "SELECT c.name, c.owner_user_id, c.commit_epoch, u.username
+             FROM conversations c LEFT JOIN users u ON u.id = c.last_commit_user_id
+             WHERE c.id = $1",
+        )
+        .bind(conversation_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
     let admin = match owner_id {
         Some(owner_id) => {
             sqlx::query_as::<_, (String,)>("SELECT username FROM users WHERE id = $1")
@@ -442,6 +448,7 @@ pub(crate) async fn conversation_info(
         members,
         pending,
         epoch,
+        last_commit_by,
         rejoin,
     })
 }

@@ -123,6 +123,13 @@ enum Command {
         #[arg(long)]
         member: String,
     },
+    /// Start a conversation's encryption over, for when no device is left that
+    /// could let the others back in; admin only. Remove anyone who should not
+    /// be in it first.
+    Restart {
+        #[arg(long)]
+        conversation: String,
+    },
     /// Mint an invite link for a conversation; admin only.
     Invite {
         #[arg(long)]
@@ -421,6 +428,13 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             thrum_cli::outln!(
                 "joined conversation {conversation} on the server; run `recv` to catch up"
             );
+        }
+        Command::Restart { conversation } => {
+            let session = load_session(&cli.state_file, base)?;
+            let chat = Chat::open(client, session, &cli.state_file)?;
+            let report = chat.restart(conversation).await?;
+            thrum_cli::outln!("restarted {conversation}");
+            report_lines(&report);
         }
         Command::Requests => {
             let session = load_session(&cli.state_file, base)?;

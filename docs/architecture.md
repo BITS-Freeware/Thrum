@@ -61,7 +61,8 @@ content.
    device that refuses a membership change it saw late asks to be welcomed
    again, and the next member to sync gives it a fresh leaf (decision
    0020). So does a device whose group `sync` finds behind the epoch the
-   server knows (decision 0021).
+   server knows (decision 0021). When no device is left to answer, the
+   admin's device starts the group over (decision 0027).
 
 ## What the server can and cannot see
 

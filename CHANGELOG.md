@@ -44,6 +44,14 @@ state saved by 0.2.x: start every client over with fresh state (see
   WebSocket frame, `{"type":"changed"}`, tells a client to look at its
   requests and sync, also when someone redeemed an invite.
   `THRUM_MAX_WAITING_REQUESTS_PER_ACCOUNT` caps unanswered requests.
+- The admin can start a conversation's encryption group over when no device
+  is left in it that could welcome the others back (decision 0027). Before, a
+  conversation whose devices had all asked to rejoin could not be used again.
+  The CLI has `restart`, and the web client a button on the group's page. The
+  conversation, its members, and stored messages stay. Epochs count on in
+  steps of 2^32 for each restart. Conversations have a `last_commit_by`, the
+  sender of the last commit the server took.
+- The web client lets an admin remove a member on the group's page.
 - `GET /v1/blocks` lists the users the caller blocks, `thrum blocks` prints
   them, and the web client's Devices page has a button to unblock each.
 
@@ -100,6 +108,8 @@ state saved by 0.2.x: start every client over with fresh state (see
 - Both clients check a downloaded attachment against the size its sender
   declared as well as its SHA-256, in one place in the core. The per-file
   key is wiped from memory after use and no longer prints in debug output.
+- An admin whose device has no group for a conversation can remove a member
+  from it. The CLI removed them on the server and then failed.
 - A notice in the web client stays for its eight seconds. An incoming message
   used to take it off the screen.
 - The self-hosting guide lists the security headers a proxy must send when

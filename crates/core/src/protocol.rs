@@ -8,6 +8,20 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
+/// How far a restart moves a conversation's epoch (decision 0027).
+///
+/// MLS counts a group's epochs from zero. Clients and the server count on
+/// when an admin starts the group over: an epoch is the number of restarts
+/// times this, plus the epoch of the MLS group made by the last one. So
+/// whatever comes after a restart is later than everything before it, and
+/// the rules for a device or a message that is behind hold unchanged.
+pub const EPOCHS_PER_RESTART: u64 = 1 << 32;
+
+/// The first epoch after the next restart, given the epoch the server knows.
+pub fn restart_epoch(server_epoch: Option<u64>) -> u64 {
+    (server_epoch.unwrap_or_default() / EPOCHS_PER_RESTART + 1) * EPOCHS_PER_RESTART
+}
+
 /// A frame a client sends to the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

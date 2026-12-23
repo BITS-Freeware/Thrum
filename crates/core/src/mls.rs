@@ -1,7 +1,8 @@
 //! MLS layer for Thrum clients.
 //!
 //! Every device is an MLS member with a `BasicCredential` whose identity is
-//! `username#device-id`. Groups are keyed by the relay conversation id, and
+//! `username#device-id`. Groups are keyed by the relay conversation id (with a
+//! number after it once the conversation was restarted, decision 0027), and
 //! all messages travel as MLS ciphertext (pure-ciphertext wire format).
 //!
 //! The device's key material lives in an OpenMLS `MemoryStorage` that this
@@ -12,6 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::membership::{CommitChanges, Leaf, ServerRoster, check_commit, check_welcome};
+use crate::protocol::{EPOCHS_PER_RESTART, restart_epoch};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
@@ -242,10 +244,50 @@ pub struct PendingCommit {
     pub rejoined: Vec<String>,
 }
 
+impl PendingCommit {
+    /// Whether this is the commit that starts a conversation's group over.
+    pub fn is_restart(&self) -> bool {
+        self.epoch > 0 && self.epoch.is_multiple_of(EPOCHS_PER_RESTART)
+    }
+}
+
 /// Where a conversation's pending commit bytes live in the key store, next
 /// to OpenMLS's own values, so they are saved and restored with them.
 fn pending_key(conversation_id: &str) -> Vec<u8> {
     format!("thrum/pending-commit/{conversation_id}").into_bytes()
+}
+
+/// Where the number of times a conversation was restarted lives (decision
+/// 0027), as this device last joined it.
+fn restarts_key(conversation_id: &str) -> Vec<u8> {
+    format!("thrum/restarts/{conversation_id}").into_bytes()
+}
+
+/// Where the leaves of a group this device dropped live, until the
+/// conversation is restarted.
+fn former_key(conversation_id: &str) -> Vec<u8> {
+    format!("thrum/former-members/{conversation_id}").into_bytes()
+}
+
+/// The MLS group id of a conversation that was restarted `restarts` times.
+/// The first group has the conversation's own id.
+fn group_id_of(conversation_id: &str, restarts: u64) -> GroupId {
+    let id = match restarts {
+        0 => conversation_id.to_string(),
+        _ => format!("{conversation_id}#{restarts}"),
+    };
+    GroupId::from_slice(id.as_bytes())
+}
+
+/// How often `conversation_id` was restarted before the group with this id
+/// was made; `None` for a group of another conversation.
+fn restarts_of(conversation_id: &str, group_id: &GroupId) -> Option<u64> {
+    let id = std::str::from_utf8(group_id.as_slice()).ok()?;
+    let restarts = match id.strip_prefix(conversation_id)? {
+        "" => 0,
+        suffix => suffix.strip_prefix('#')?.parse().ok()?,
+    };
+    (group_id_of(conversation_id, restarts) == *group_id).then_some(restarts)
 }
 
 /// A device's MLS state: key store, signer and credential.
@@ -500,8 +542,47 @@ impl DeviceCrypto {
     }
 
     fn group(&self, conversation_id: &str) -> Result<Option<MlsGroup>, MlsError> {
-        let group_id = GroupId::from_slice(conversation_id.as_bytes());
+        let group_id = group_id_of(conversation_id, self.restarts(conversation_id)?);
         MlsGroup::load(self.provider.storage(), &group_id).map_err(other)
+    }
+
+    /// How often the conversation had been restarted when the group this
+    /// device holds was made.
+    fn restarts(&self, conversation_id: &str) -> Result<u64, MlsError> {
+        Ok(self
+            .stored(&restarts_key(conversation_id))?
+            .unwrap_or_default())
+    }
+
+    /// The epoch of a conversation's group, counted on across restarts
+    /// (see [`EPOCHS_PER_RESTART`]).
+    fn epoch_of(&self, conversation_id: &str, group: &MlsGroup) -> Result<u64, MlsError> {
+        Ok(self.restarts(conversation_id)? * EPOCHS_PER_RESTART + group.epoch().as_u64())
+    }
+
+    /// Read a value of Thrum's own from the key store.
+    fn stored<T: serde::de::DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>, MlsError> {
+        let stored = self
+            .provider
+            .storage()
+            .values
+            .read()
+            .unwrap()
+            .get(key)
+            .cloned();
+        stored
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(other))
+            .transpose()
+    }
+
+    /// Write a value of Thrum's own to the key store; `None` removes it.
+    fn store<T: Serialize>(&self, key: Vec<u8>, value: Option<&T>) -> Result<(), MlsError> {
+        let mut values = self.provider.storage().values.write().unwrap();
+        match value {
+            Some(value) => values.insert(key, serde_json::to_vec(value).map_err(other)?),
+            None => values.remove(&key),
+        };
+        Ok(())
     }
 
     fn group_mut(&self, conversation_id: &str) -> Result<MlsGroup, MlsError> {
@@ -518,12 +599,13 @@ impl DeviceCrypto {
         if self.has_group(conversation_id)? {
             return Ok(());
         }
+        let restarts = self.restarts(conversation_id)?;
         let config = create_config();
         MlsGroup::new_with_group_id(
             &self.provider,
             &self.signer,
             &config,
-            GroupId::from_slice(conversation_id.as_bytes()),
+            group_id_of(conversation_id, restarts),
             self.credential_with_key.clone(),
         )
         .map_err(other)?;
@@ -610,7 +692,7 @@ impl DeviceCrypto {
         group
             .clear_pending_commit(self.provider.storage())
             .map_err(other)?;
-        let epoch = group.epoch().as_u64();
+        let epoch = self.epoch_of(conversation_id, &group)?;
         let (commit, welcome, _) = group
             .add_members(&self.provider, &self.signer, &packages)
             .map_err(other)?;
@@ -650,7 +732,7 @@ impl DeviceCrypto {
                 (leaf.identity == identity).then_some(member.index)
             })
             .ok_or(MlsError::UnknownMember)?;
-        let epoch = group.epoch().as_u64();
+        let epoch = self.epoch_of(conversation_id, &group)?;
         let (commit, _, _) = group
             .remove_members(&self.provider, &self.signer, &[index])
             .map_err(other)?;
@@ -698,7 +780,7 @@ impl DeviceCrypto {
                     .ok_or(MlsError::UnknownMember)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let epoch = group.epoch().as_u64();
+        let epoch = self.epoch_of(conversation_id, &group)?;
         let messages = group
             .swap_members(&self.provider, &self.signer, &indexes, &packages)
             .map_err(other)?;
@@ -730,10 +812,53 @@ impl DeviceCrypto {
     /// the others, and a welcome brings it back.
     pub fn forget_group(&self, conversation_id: &str) -> Result<(), MlsError> {
         if let Some(mut group) = self.group(conversation_id)? {
+            // For a restart: whom the group had let in.
+            let former = self.group_members(conversation_id)?;
+            self.store(former_key(conversation_id), Some(&former))?;
             group.delete(self.provider.storage()).map_err(other)?;
         }
-        self.store_pending(conversation_id, None)?;
-        Ok(())
+        self.store_pending(conversation_id, None)
+    }
+
+    /// Start a conversation's group over (decision 0027), for when no
+    /// device is left in it that could let the others back in. This device
+    /// drops what it had and makes a new group with only itself in it.
+    /// `server_epoch` is the epoch the server knows.
+    ///
+    /// The commit returned is pending, like that of
+    /// [`DeviceCrypto::stage_add_members`]. It changes nobody else; taking it
+    /// is how the server learns of the restart. Everyone else is added
+    /// afterwards, in the usual way. Also returns the identities that were
+    /// in the group before, which had all been let in once.
+    pub fn stage_restart(
+        &self,
+        conversation_id: &str,
+        server_epoch: Option<u64>,
+    ) -> Result<(PendingCommit, Vec<String>), MlsError> {
+        self.forget_group(conversation_id)?;
+        let former: Vec<String> = self
+            .stored(&former_key(conversation_id))?
+            .unwrap_or_default();
+        self.store::<()>(former_key(conversation_id), None)?;
+        let epoch = restart_epoch(server_epoch);
+        self.store(
+            restarts_key(conversation_id),
+            Some(&(epoch / EPOCHS_PER_RESTART)),
+        )?;
+        self.create_group(conversation_id)?;
+        let mut group = self.group_mut(conversation_id)?;
+        let commit = group
+            .self_update(&self.provider, &self.signer, LeafNodeParameters::default())
+            .map_err(other)?
+            .into_commit();
+        let pending = PendingCommit {
+            epoch,
+            commit: commit.tls_serialize_detached().map_err(other)?,
+            welcome: None,
+            rejoined: Vec::new(),
+        };
+        self.store_pending(conversation_id, Some(&pending))?;
+        Ok((pending, former))
     }
 
     fn validated_packages(&self, key_packages: &[Vec<u8>]) -> Result<Vec<KeyPackage>, MlsError> {
@@ -766,17 +891,7 @@ impl DeviceCrypto {
     }
 
     fn stored_pending(&self, conversation_id: &str) -> Result<Option<PendingCommit>, MlsError> {
-        let stored = self
-            .provider
-            .storage()
-            .values
-            .read()
-            .unwrap()
-            .get(&pending_key(conversation_id))
-            .cloned();
-        stored
-            .map(|bytes| serde_json::from_slice(&bytes).map_err(other))
-            .transpose()
+        self.stored(&pending_key(conversation_id))
     }
 
     /// The server refused this device's pending commit (another commit
@@ -794,17 +909,7 @@ impl DeviceCrypto {
         conversation_id: &str,
         pending: Option<&PendingCommit>,
     ) -> Result<(), MlsError> {
-        let key = pending_key(conversation_id);
-        let mut values = self.provider.storage().values.write().unwrap();
-        match pending {
-            Some(pending) => {
-                values.insert(key, serde_json::to_vec(pending).map_err(other)?);
-            }
-            None => {
-                values.remove(&key);
-            }
-        }
-        Ok(())
+        self.store(pending_key(conversation_id), pending)
     }
 
     /// Encrypt an application payload for the conversation's group.
@@ -883,7 +988,16 @@ impl DeviceCrypto {
                 .try_into_protocol_message()
                 .map_err(other)
         })?;
-        if message.group_id() == group.group_id() && message.epoch() > group.epoch() {
+        if message.group_id() == group.group_id() {
+            if message.epoch() > group.epoch() {
+                return Ok(Incoming::Early);
+            }
+        } else if restarts_of(conversation_id, message.group_id())
+            .is_some_and(|restarts| restarts > self.restarts(conversation_id).unwrap_or_default())
+            && message.content_type() == ContentType::Application
+        {
+            // The conversation was restarted, and the welcome that lets this
+            // device into the new group is still to come.
             return Ok(Incoming::Early);
         }
         let processed = match group.process_message(&self.provider, message) {
@@ -932,9 +1046,9 @@ impl DeviceCrypto {
     /// Process a serialized welcome that arrived in `conversation_id`: join
     /// the group. Returns the group's conversation id.
     ///
-    /// The welcome is refused unless [`check_welcome`] accepts it: its group
-    /// must be this conversation, and each of its leaves an active device of
-    /// a member with its registered key. A device that already holds an
+    /// The welcome is refused unless its group is this conversation's and
+    /// [`check_welcome`] accepts it: each of its leaves must be an active
+    /// device of a member with its registered key. A device that already holds an
     /// active group for the conversation refuses it too. On any refusal or
     /// error the device state is rolled back, so the one-time key package
     /// the welcome was meant for stays usable.
@@ -952,8 +1066,10 @@ impl DeviceCrypto {
     /// has missed commits: it was removed (the server removal comes first,
     /// so the removed device never gets the commit that removes it) and is
     /// now being added again. Its old group is dropped and the welcome
-    /// joins the current one. A device that is up to date still refuses a
-    /// welcome for a group it is in.
+    /// joins the current one. The same happens after a restart (decision
+    /// 0027), which raises the epoch above that of every earlier group. A
+    /// device that is up to date still refuses a welcome for a group it is in.
+    /// Without `server_epoch` the conversation counts as never restarted.
     pub fn process_welcome_at(
         &self,
         conversation_id: &str,
@@ -984,16 +1100,31 @@ impl DeviceCrypto {
         }
         let processed = ProcessedWelcome::new_from_welcome(&self.provider, &join_config(), welcome)
             .map_err(other)?;
-        let group_id =
-            String::from_utf8_lossy(processed.unverified_group_info().group_id().as_slice())
-                .into_owned();
-        if group_id != conversation_id {
+        let group_id = processed.unverified_group_info().group_id().clone();
+        let Some(restarts) = restarts_of(conversation_id, &group_id) else {
             return Err(MlsError::Other(format!(
-                "welcome names group {group_id:?} but arrived in conversation {conversation_id:?}"
+                "welcome names group {:?} but arrived in conversation {conversation_id:?}",
+                String::from_utf8_lossy(group_id.as_slice())
+            )));
+        };
+        // The server took the commit this welcome came with, so its group
+        // cannot be ahead of the epoch the server knows, and one made before
+        // a restart leads nowhere.
+        let epoch = restarts * EPOCHS_PER_RESTART
+            + processed
+                .unverified_group_info()
+                .group_context()
+                .epoch()
+                .as_u64();
+        let known = server_epoch.unwrap_or_default();
+        if restarts != known / EPOCHS_PER_RESTART || server_epoch.is_some() && epoch > known {
+            return Err(MlsError::Other(format!(
+                "welcome to a group in epoch {epoch}, but the server knows epoch {known}"
             )));
         }
         if let Some(mut existing) = self.group(conversation_id)? {
-            let behind = server_epoch.is_some_and(|epoch| existing.epoch().as_u64() < epoch);
+            let own_epoch = self.epoch_of(conversation_id, &existing)?;
+            let behind = server_epoch.is_some_and(|epoch| own_epoch < epoch);
             if existing.is_active() && !behind {
                 return Err(MlsError::Other(
                     "this device is already in the conversation's group".into(),
@@ -1011,17 +1142,17 @@ impl DeviceCrypto {
             .members()
             .map(|member| leaf_of(&member.credential, &member.signature_key))
             .collect();
-        check_welcome(roster, conversation_id, &group_id, &self.identity, &members).map_err(
-            |reason| {
-                if reason.starts_with("welcome refused:") {
-                    MlsError::Refused(reason)
-                } else {
-                    MlsError::Other(reason)
-                }
-            },
-        )?;
+        check_welcome(roster, &self.identity, &members).map_err(|reason| {
+            if reason.starts_with("welcome refused:") {
+                MlsError::Refused(reason)
+            } else {
+                MlsError::Other(reason)
+            }
+        })?;
         staged.into_group(&self.provider).map_err(other)?;
-        Ok(group_id)
+        self.store(restarts_key(conversation_id), Some(&restarts))?;
+        self.store_pending(conversation_id, None)?;
+        Ok(conversation_id.to_string())
     }
 
     /// The credential identities of all current group members. A leaf
@@ -1042,10 +1173,11 @@ impl DeviceCrypto {
         Ok(self.group_mut(conversation_id)?.ciphersuite() as u16)
     }
 
-    /// The group's current epoch. Members that have applied the same
-    /// commits agree on it, so tests can check that devices converge.
+    /// The group's current epoch, which goes on counting when the
+    /// conversation is restarted (see [`EPOCHS_PER_RESTART`]). Members that
+    /// have applied the same commits agree on it.
     pub fn group_epoch(&self, conversation_id: &str) -> Result<u64, MlsError> {
-        Ok(self.group_mut(conversation_id)?.epoch().as_u64())
+        self.epoch_of(conversation_id, &self.group_mut(conversation_id)?)
     }
 
     /// Every current leaf with its signature key.
@@ -1828,6 +1960,125 @@ mod tests {
             bob.process_incoming(&conversation, &later, &roster),
             Ok(Incoming::Early)
         ));
+    }
+
+    /// Alice and Bob both dropped the group, so neither can let the other
+    /// back in. Alice starts it over, and everything from before is behind.
+    #[test]
+    fn a_restart_brings_back_a_group_nobody_is_in() {
+        let alice = device("alice", 1);
+        let bob = device("bob", 1);
+        let carol = device("carol", 1);
+        let (_, conversation) = setup_two(&alice, &bob);
+        let conversation = String::from_utf8(conversation).unwrap();
+        let roster = roster_of(&[&alice, &bob, &carol]);
+        let before = alice.encrypt(&conversation, b"before").unwrap();
+        let old = alice
+            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()], &[])
+            .unwrap();
+        alice.forget_group(&conversation).unwrap();
+
+        let (restart, former) = alice.stage_restart(&conversation, Some(7)).unwrap();
+        assert_eq!(former, vec!["alice#device-1", "bob#device-1"]);
+        assert_eq!(restart.epoch, EPOCHS_PER_RESTART);
+        // What it left pending survives a restart of the client.
+        let alice = DeviceCrypto::from_json(&alice.to_json().unwrap()).unwrap();
+        assert_eq!(
+            alice.pending_commit(&conversation).unwrap(),
+            Some(restart.clone())
+        );
+        alice.confirm_commit(&conversation).unwrap();
+        assert_eq!(
+            alice.group_epoch(&conversation).unwrap(),
+            EPOCHS_PER_RESTART + 1
+        );
+        let add = alice
+            .stage_add_members(
+                &conversation,
+                &[
+                    bob.new_key_package().unwrap(),
+                    carol.new_key_package().unwrap(),
+                ],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(add.epoch, EPOCHS_PER_RESTART + 1);
+        alice.confirm_commit(&conversation).unwrap();
+        let after = alice.encrypt(&conversation, b"after").unwrap();
+        let known = Some(alice.group_epoch(&conversation).unwrap());
+
+        // Bob still holds the old group: it reads what was sent in it, the
+        // new group's commits pass it by, and its messages wait.
+        let read = |device: &DeviceCrypto, message: &[u8]| {
+            device.process_incoming(&conversation, message, &roster)
+        };
+        assert!(matches!(
+            read(&bob, &before),
+            Ok(Incoming::Application { .. })
+        ));
+        for commit in [&restart.commit, &add.commit] {
+            assert_eq!(read(&bob, commit).unwrap(), Incoming::Ignored);
+        }
+        assert_eq!(read(&bob, &after).unwrap(), Incoming::Early);
+        let welcome = add.welcome.unwrap();
+        for device in [&bob, &carol] {
+            // The welcome of the old group no longer leads anywhere.
+            assert!(
+                device
+                    .process_welcome_at(
+                        &conversation,
+                        old.welcome.as_ref().unwrap(),
+                        &roster,
+                        known
+                    )
+                    .is_err()
+            );
+            device
+                .process_welcome_at(&conversation, &welcome, &roster, known)
+                .expect("into the new group");
+            assert_eq!(Some(device.group_epoch(&conversation).unwrap()), known);
+            assert!(matches!(
+                read(device, &after),
+                Ok(Incoming::Application { .. })
+            ));
+            assert_eq!(read(device, &before).unwrap(), Incoming::Ignored);
+        }
+        let again = alice.stage_restart(&conversation, known).unwrap();
+        assert_eq!(again.0.epoch, 2 * EPOCHS_PER_RESTART);
+        assert_eq!(again.1.len(), 3);
+    }
+
+    /// A member could make a group of its own for the conversation. A device
+    /// joins only one the server can have taken the commit of.
+    #[test]
+    fn a_welcome_the_server_cannot_know_is_refused() {
+        let alice = device("alice", 1);
+        let bob = device("bob", 1);
+        let roster = roster_of(&[&alice, &bob]);
+        let package = || vec![bob.new_key_package().unwrap()];
+        alice.stage_restart("conversation", Some(3)).unwrap();
+        alice.confirm_commit("conversation").unwrap();
+        let restarted = alice
+            .stage_add_members("conversation", &package(), &[])
+            .unwrap()
+            .welcome
+            .unwrap();
+        let known = EPOCHS_PER_RESTART + 2;
+        for epoch in [
+            None,
+            Some(3),
+            Some(known - 1),
+            Some(known + EPOCHS_PER_RESTART),
+        ] {
+            let joined = bob.process_welcome_at("conversation", &restarted, &roster, epoch);
+            assert!(joined.is_err(), "{epoch:?}");
+        }
+        assert!(
+            bob.process_welcome_at("conversatio", &restarted, &roster, Some(known))
+                .is_err()
+        );
+        bob.process_welcome_at("conversation", &restarted, &roster, Some(known))
+            .expect("the epoch the server knows");
     }
 
     #[test]

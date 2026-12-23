@@ -50,6 +50,8 @@ interface Staged {
   commit: Uint8Array;
   welcome: Uint8Array | null;
   rejoined: string[];
+  /** Whether it starts the conversation's group over (decision 0027). */
+  restart: boolean;
 }
 
 /** What `decodeServerFrame` returns. */
@@ -543,13 +545,11 @@ export class CryptoSession {
           continue;
         }
         // The server answered and refused it for good: nobody else has it.
-        this.dropPending(conversationId);
-        await this.persist();
+        await this.dropRefused(conversationId, staged);
         throw error;
       }
       if (id === null) {
-        this.dropPending(conversationId);
-        await this.persist();
+        await this.dropRefused(conversationId, staged);
         return false;
       }
       // The live connection may have merged it already, when the server
@@ -564,11 +564,48 @@ export class CryptoSession {
     throw lastError;
   }
 
-  /** Drop a pending commit, if the group still holds one. */
-  private dropPending(conversationId: string): void {
+  /**
+   * Drop a commit the server refused, if the group still holds it. The group
+   * stays in its epoch, unless the commit was a restart: then only this
+   * device is in that group, so it goes too, and the device asks the others.
+   */
+  private async dropRefused(conversationId: string, staged: Staged): Promise<void> {
     if (this.device?.pending_commit(conversationId) !== null) {
       this.device?.discard_commit(conversationId);
     }
+    await this.persist();
+    if (staged.restart) await this.askToRejoin(conversationId, "could not restart the group");
+  }
+
+  /**
+   * Start a conversation's encryption group over (decision 0027), for when
+   * every device has dropped it and nobody is left to welcome the others
+   * back. Admin only, enforced by the server. This device makes a new group
+   * and adds the current members' devices to it. Those that were in the
+   * group before need no new approval.
+   */
+  async restart(conversationId: string): Promise<void> {
+    await this.exclusive(async () => {
+      if (!this.device) throw new Error("not logged in");
+      // What is still queued can only be read in the group there was.
+      await this.catchUp?.(Date.now());
+      const conversations = await this.api.listConversations();
+      const state = conversations.find((entry) => entry.id === conversationId);
+      if (!state) throw new Error("you are not in this conversation");
+      if (state.admin !== this.session?.username) throw new ApiError(403, "not_admin");
+      const { pending, former } = this.device.stage_restart(
+        conversationId,
+        state.epoch ?? undefined,
+      ) as unknown as { pending: Staged; former: string[] };
+      const trusted = await loadTrusted();
+      for (const identity of former) trusted.add(identity);
+      await saveTrusted(trusted);
+      if (!(await this.sendStaged(conversationId, pending))) {
+        throw new Error("another of your devices restarted it first; this one asked to be let in");
+      }
+      await this.syncGroup(conversationId, state.members);
+      await this.refreshConversation(conversationId);
+    });
   }
 
   /** Settle what an earlier change left behind: resend a commit still pending. */
@@ -989,6 +1026,8 @@ export class CryptoSession {
     await this.caughtUp?.();
     await this.applyTakenCommits(conversationId);
     await this.refreshConversation(conversationId);
+    // Without a group, a member that has one removes the leaves instead.
+    if (!this.device.has_group(conversationId)) return;
     await this.settlePending(conversationId);
     const prefix = `${username.toLowerCase()}#`;
     const targets = (this.device.group_members(conversationId) as unknown as string[]).filter(
@@ -1198,14 +1237,13 @@ export class CryptoSession {
       // A welcome only counts for the conversation it arrived in, and
       // only when every member it names is on the server's roster with
       // its bound key. A refusal leaves the device unchanged, so retry
-      // once with a fresh roster in case a member was just added. A device
-      // that holds a group for the conversation passes the server's epoch:
-      // a group behind it was left by a removal, and the welcome replaces
-      // it (decision 0018). A failed request throws, which leaves the
+      // once with a fresh roster in case a member was just added. The
+      // server's epoch says whether the welcome leads to the group as it is
+      // now, and whether a group this device holds is behind it: then it was
+      // left by a removal (decision 0018) or a restart (decision 0027), and
+      // the welcome replaces it. A failed request throws, which leaves the
       // welcome queued.
-      const serverEpoch = this.device.has_group(conversationId)
-        ? await this.serverEpoch(conversationId)
-        : null;
+      const serverEpoch = await this.serverEpoch(conversationId);
       let refused: string | null = null;
       for (const refresh of [false, true]) {
         const roster = await this.serverRoster(conversationId, refresh);
@@ -1438,6 +1476,8 @@ async function storeConversation(info: ConversationInfo): Promise<void> {
     id: info.id,
     members: info.members,
     name: info.name ?? null,
+    admin: info.admin ?? "",
+    lastChangeBy: info.last_commit_by ?? null,
     pending: info.pending ?? [],
   });
 }

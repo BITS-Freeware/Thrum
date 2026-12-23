@@ -25,7 +25,9 @@ into a group state nobody else had (#46).
    expects for each conversation. A commit for an epoch another commit
    already took is refused with `409 stale_epoch`. A commit for a later
    epoch than expected is taken, because commits sent without an epoch
-   (older clients) advance the group unseen.
+   (older clients) advance the group unseen. *(Decision 0027: epochs count on
+   when the group is restarted, and an epoch from after a restart that the
+   server does not know is refused.)*
 3. **A retry of the last commit taken is answered, not refused.** The
    server keeps the hash and id of the last commit it took; the same
    bytes sent again get that id and are not queued twice. A sender whose

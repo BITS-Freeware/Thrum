@@ -44,6 +44,9 @@ export interface StoredConversation {
   id: string;
   members: string[];
   name: string | null;
+  admin?: string;
+  /** Who made the last change to the group, as far as the server knows. */
+  lastChangeBy?: string | null;
   /** People asked to join who have not answered, as the admin sees them. */
   pending?: string[];
 }

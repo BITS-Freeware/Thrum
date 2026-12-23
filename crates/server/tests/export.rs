@@ -121,6 +121,7 @@ fn columns() -> BTreeMap<&'static str, Vec<(&'static str, Column)>> {
                 ("commit_epoch", Omitted(PLUMBING)),
                 ("last_commit_hash", Omitted(PLUMBING)),
                 ("last_commit_id", Omitted(PLUMBING)),
+                ("last_commit_user_id", Omitted(PLUMBING)),
             ],
         ),
         (
