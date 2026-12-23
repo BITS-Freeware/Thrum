@@ -200,7 +200,7 @@ impl DeviceState {
     }
 
     /// The commit this device staged and has neither confirmed nor
-    /// discarded: `{ epoch, commit, welcome, rejoined }`, or `null`.
+    /// discarded: `{ epoch, commit, welcome, rejoined, restart }`, or `null`.
     pub fn pending_commit(&self, conversation_id: &str) -> Result<JsValue, JsValue> {
         match self
             .inner
@@ -229,7 +229,30 @@ impl DeviceState {
         self.inner.forget_group(conversation_id).map_err(js_error)
     }
 
-    /// The group's current MLS epoch.
+    /// Drop this device's copy of the group and stage the commit that starts
+    /// it over with this device alone in it (decision 0027), given the epoch
+    /// the server knows. Returns `{ pending, former }`: the pending commit,
+    /// and the identities that were in the group before.
+    pub fn stage_restart(
+        &self,
+        conversation_id: &str,
+        server_epoch: Option<f64>,
+    ) -> Result<JsValue, JsValue> {
+        let (pending, former) = self
+            .inner
+            .stage_restart(conversation_id, server_epoch.map(|epoch| epoch as u64))
+            .map_err(js_error)?;
+        let identities = js_sys::Array::new();
+        for identity in former {
+            identities.push(&identity.into());
+        }
+        object(&[
+            ("pending", pending_object(&pending)?),
+            ("former", identities.into()),
+        ])
+    }
+
+    /// The group's current epoch, counted on across restarts.
     pub fn group_epoch(&self, conversation_id: &str) -> Result<f64, JsValue> {
         self.inner
             .group_epoch(conversation_id)
@@ -285,9 +308,10 @@ impl DeviceState {
     /// Process a serialized welcome that arrived in `conversation_id`: join
     /// the group if the welcome is for that conversation and every other
     /// member is on the server's roster with its bound key. `server_epoch`
-    /// is the epoch the server knows for the conversation, given when this
-    /// device already holds a group for it: a group behind it is dropped
-    /// for the welcome (decision 0018). Returns `{ kind: "joined" }`, or
+    /// is the epoch the server knows for the conversation: a welcome to a
+    /// group that is not the current one is refused, and a group this device
+    /// holds that is behind it is dropped for the welcome (decisions 0018 and
+    /// 0027). Returns `{ kind: "joined" }`, or
     /// `{ kind: "refused", reason }` when the welcome brings a device the
     /// server no longer lists, so the caller asks to be welcomed again
     /// (decision 0020). Throws otherwise. Anything but a join leaves the
@@ -362,6 +386,7 @@ fn pending_object(pending: &core::mls::PendingCommit) -> Result<JsValue, JsValue
             },
         ),
         ("rejoined", rejoined.into()),
+        ("restart", pending.is_restart().into()),
     ])
 }
 

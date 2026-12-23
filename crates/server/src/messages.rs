@@ -1,7 +1,7 @@
 //! Conversation and message storage: fan-out, catch-up, expiry.
 
 use sqlx::AnyPool;
-use thrum_core::protocol::ServerFrame;
+use thrum_core::protocol::{EPOCHS_PER_RESTART, ServerFrame, restart_epoch};
 use uuid::Uuid;
 
 use crate::accounts::now;
@@ -74,13 +74,26 @@ pub struct Stored {
 }
 
 /// Refuse `epoch` when a commit already took it: `expected` is the epoch
-/// after the last commit the server took, or `None` before the first.
-fn check_epoch(epoch: u64, expected: Option<i64>) -> Result<i64, ApiError> {
-    let epoch = i64::try_from(epoch).map_err(|_| ApiError::bad_request("bad_epoch"))?;
-    if expected.is_some_and(|expected| epoch < expected) {
+/// after the last commit the server took, or `None` before the first. An
+/// epoch after a restart the server knows nothing of, or one with no room
+/// for another before the next restart, is refused too: taken, it would
+/// leave every group of the conversation behind.
+fn check_epoch(epoch: u64, expected: Option<i64>) -> Result<(), ApiError> {
+    let expected = known_epoch(expected);
+    if epoch < expected {
         return Err(ApiError::conflict("stale_epoch"));
     }
-    Ok(epoch)
+    if epoch / EPOCHS_PER_RESTART > expected / EPOCHS_PER_RESTART
+        || epoch % EPOCHS_PER_RESTART == EPOCHS_PER_RESTART - 1
+    {
+        return Err(ApiError::bad_request("bad_epoch"));
+    }
+    Ok(())
+}
+
+/// The epoch in a conversation's row, as the clients count it.
+fn known_epoch(stored: Option<i64>) -> u64 {
+    stored.map_or(0, |epoch| u64::try_from(epoch).unwrap_or_default())
 }
 
 /// Store an opaque message and fan delivery rows out to every live device
@@ -107,6 +120,10 @@ fn check_epoch(epoch: u64, expected: Option<i64>) -> Result<i64, ApiError> {
 /// same way (decision 0024): its sender has not applied that commit, so it
 /// may be encrypting to a device the commit removed, or in a group nobody
 /// else is in any more. The sender catches up and encrypts it again.
+///
+/// A commit for the first epoch after a restart starts the group over
+/// (decision 0027). Only the conversation's admin may send one, and it
+/// answers every request to rejoin the group before it.
 ///
 /// `commit` holds what comes with a commit: the welcome for the devices it
 /// adds, stored right after it, so nothing sent in the new epoch can come
@@ -176,9 +193,10 @@ pub async fn store_message(
         {
             return Err(ApiError::not_found());
         }
-        let (expected, last_hash, last_id) =
-            sqlx::query_as::<_, (Option<i64>, Option<String>, Option<String>)>(
-                "SELECT commit_epoch, last_commit_hash, last_commit_id FROM conversations WHERE id = $1",
+        let (expected, last_hash, last_id, admin) =
+            sqlx::query_as::<_, (Option<i64>, Option<String>, Option<String>, Option<i64>)>(
+                "SELECT commit_epoch, last_commit_hash, last_commit_id, owner_user_id
+                 FROM conversations WHERE id = $1",
             )
             .bind(conversation_id)
             .fetch_one(&mut *tx)
@@ -192,14 +210,28 @@ pub async fn store_message(
                 recipients: Vec::new(),
             }]);
         }
-        let epoch = check_epoch(epoch, expected)?;
+        if epoch == restart_epoch(Some(known_epoch(expected))) {
+            if admin != Some(sender_user) {
+                return Err(ApiError::forbidden("not_admin"));
+            }
+            sqlx::query("DELETE FROM rejoin_requests WHERE conversation_id = $1")
+                .bind(conversation_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| internal())?;
+        } else {
+            check_epoch(epoch, expected)?;
+        }
+        let next = i64::try_from(epoch + 1).map_err(|_| ApiError::bad_request("bad_epoch"))?;
         sqlx::query(
-            "UPDATE conversations SET commit_epoch = $1, last_commit_hash = $2, last_commit_id = $3
-             WHERE id = $4",
+            "UPDATE conversations SET commit_epoch = $1, last_commit_hash = $2,
+                 last_commit_id = $3, last_commit_user_id = $4
+             WHERE id = $5",
         )
-        .bind(epoch + 1)
+        .bind(next)
         .bind(&hash)
         .bind(&message_id)
+        .bind(sender_user)
         .bind(conversation_id)
         .execute(&mut *tx)
         .await

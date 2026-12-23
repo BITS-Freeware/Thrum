@@ -306,3 +306,67 @@ async fn a_commit_and_its_welcome_may_each_be_as_large_as_a_message() {
         );
     }
 }
+
+/// The admin can start the group over: the first commit after the restart is
+/// theirs to send, and everything from before it is behind.
+#[tokio::test]
+async fn only_the_admin_restarts_a_group_and_what_came_before_is_stale() {
+    const RESTART: u64 = thrum_core::protocol::EPOCHS_PER_RESTART;
+    let app = TestApp::spawn().await;
+    let alice = user(&app, "alice").await;
+    let bob = user(&app, "bob").await;
+    let token = alice["token"].as_str().unwrap();
+    let conv = conversation(&app, token, &["bob"]).await;
+    let seen = async || -> Value {
+        let list = app.get("/v1/conversations", Some(token)).await;
+        list.json::<Value>().await.unwrap()[0].clone()
+    };
+    assert_eq!(seen().await["last_commit_by"], Value::Null);
+    assert_eq!(send(&app, &bob, &conv, b"zero", Some(0)).await.0, 201);
+    assert_eq!(seen().await["last_commit_by"], "bob");
+    for session in [&alice, &bob] {
+        let path = format!("/v1/conversations/{conv}/rejoin");
+        let asked = app.post_bytes(&path, session["token"].as_str(), b"").await;
+        assert_eq!(asked.status(), 204);
+    }
+
+    // Nobody can move the epoch out of the others' reach.
+    for (session, epoch, status) in [
+        (&bob, RESTART, 403),
+        (&bob, RESTART + 1, 400),
+        (&alice, RESTART + 1, 400),
+        (&alice, 2 * RESTART, 400),
+        (&alice, RESTART - 1, 400),
+        (&bob, u64::MAX, 400),
+    ] {
+        let sent = send(&app, session, &conv, b"far", Some(epoch)).await;
+        assert_eq!(sent.0, status, "{epoch}");
+    }
+    let early = format!("?epoch={RESTART}");
+    assert_eq!(send_with(&app, &alice, &conv, b"x", &early).await.0, 400);
+    assert_eq!(seen().await["epoch"], 1);
+    assert_eq!(seen().await["rejoin"].as_array().unwrap().len(), 2);
+
+    let (status, id) = send(&app, &alice, &conv, b"restart", Some(RESTART)).await;
+    assert_eq!(status, 201);
+    assert_eq!(seen().await["epoch"], RESTART + 1);
+    assert_eq!(seen().await["last_commit_by"], "alice");
+    assert_eq!(seen().await["rejoin"], json!([]), "answered all at once");
+    // A retry gets the same answer, and a second restart by another device
+    // that did not know of this one is behind.
+    let again = send(&app, &alice, &conv, b"restart", Some(RESTART)).await;
+    assert_eq!(again, (201, id));
+    assert_eq!(
+        send(&app, &alice, &conv, b"mine", Some(RESTART)).await.0,
+        409
+    );
+    assert_eq!(send(&app, &bob, &conv, b"old", Some(1)).await.0, 409);
+    assert_eq!(
+        send_with(&app, &bob, &conv, b"old", "?epoch=1").await.0,
+        409
+    );
+    let query = format!("?epoch={}", RESTART + 1);
+    assert_eq!(send_with(&app, &bob, &conv, b"new", &query).await.0, 201);
+    let next = send(&app, &alice, &conv, b"again", Some(2 * RESTART)).await;
+    assert_eq!(next.0, 201);
+}

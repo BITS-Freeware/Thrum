@@ -18,6 +18,10 @@ export interface ConversationInfo {
   name?: string | null;
   epoch?: number | null;
   rejoin?: string[];
+  /** Username of the admin. */
+  admin?: string;
+  /** Who sent the last commit the server took. */
+  last_commit_by?: string | null;
   /** People asked to join who have not answered; only the admin sees them. */
   pending?: string[];
 }

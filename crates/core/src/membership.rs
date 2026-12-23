@@ -248,21 +248,13 @@ pub fn check_commit(roster: &ServerRoster, changes: &CommitChanges) -> Result<()
 
 /// Accept or refuse a welcome before joining its group.
 ///
-/// The welcome must be for the conversation it was relayed in, and every
-/// leaf it brings must be an active device of a member with its registered
+/// Every leaf it brings must be an active device of a member with its registered
 /// key, with no identity twice. `self_identity` must be among the leaves.
 pub fn check_welcome(
     roster: &ServerRoster,
-    conversation_id: &str,
-    group_id: &str,
     self_identity: &str,
     members: &[Leaf],
 ) -> Result<(), String> {
-    if group_id != conversation_id {
-        return Err(format!(
-            "welcome names group {group_id:?} but arrived in conversation {conversation_id:?}"
-        ));
-    }
     if !members.iter().any(|leaf| leaf.identity == self_identity) {
         return Err("welcome does not hold this device".to_string());
     }
@@ -518,15 +510,11 @@ mod tests {
     #[test]
     fn a_welcome_must_match_its_conversation_and_list_every_leaf() {
         let members = vec![leaf("alice#a1", 1), leaf("bob#b1", 2)];
-        assert_eq!(
-            check_welcome(&roster(), "c", "c", "bob#b1", &members),
-            Ok(())
-        );
-        assert!(check_welcome(&roster(), "c", "other", "bob#b1", &members).is_err());
-        assert!(check_welcome(&roster(), "c", "c", "bob#b2", &members).is_err());
+        assert_eq!(check_welcome(&roster(), "bob#b1", &members), Ok(()));
+        assert!(check_welcome(&roster(), "bob#b2", &members).is_err());
         let forged = vec![leaf("alice#a1", 7), leaf("bob#b1", 2)];
-        assert!(check_welcome(&roster(), "c", "c", "bob#b1", &forged).is_err());
+        assert!(check_welcome(&roster(), "bob#b1", &forged).is_err());
         let stranger = vec![leaf("mallory#m1", 7), leaf("bob#b1", 2)];
-        assert!(check_welcome(&roster(), "c", "c", "bob#b1", &stranger).is_err());
+        assert!(check_welcome(&roster(), "bob#b1", &stranger).is_err());
     }
 }

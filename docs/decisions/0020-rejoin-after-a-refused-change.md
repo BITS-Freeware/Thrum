@@ -65,6 +65,8 @@ The price is more moving parts and more commits.
 - A device that saw a change late misses what was sent between its refusal
   and its new welcome. Nobody can read that for it. After the welcome it
   reads the group again.
+- When every device has asked, nobody is left to answer. The admin can then
+  restart the group (decision 0027).
 - Each rejoin costs a commit. A device that keeps refusing keeps asking,
   and each request is answered once.
 - Any member can replace any member's device leaf, though only with a leaf

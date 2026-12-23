@@ -107,7 +107,7 @@ function errorText(error: unknown): string {
     if (error.code === "username_taken") return "That name is already taken.";
     if (error.code === "too_large") return "That file is over this server's size limit.";
     if (error.code === "quota_exceeded") return "Daily upload quota reached on this server.";
-    if (error.code === "forbidden") return "Only the group's admin can do that.";
+    if (error.code === "not_admin") return "Only the group's admin can do that.";
     if (error.code === "blocked") return "You have blocked them, or they have blocked you.";
     if (error.code === "too_many_requests_waiting") {
       return "Too many people you asked have not answered yet. Wait for them, or take a request back on the group's page.";
@@ -474,7 +474,9 @@ async function renderConversation(conversationId: string): Promise<void> {
   const state = document.createElement("p");
   state.className = "banner";
   if (conversation && !session?.hasGroup(conversationId)) {
-    state.textContent = "Waiting for another member's device to let this one in.";
+    state.textContent = `Waiting for another member's device to let this one in. If nobody can, ${
+      isAdmin(conversation) ? "you" : "the admin"
+    } can restart the encryption under Details.`;
     screen.append(state);
   } else if (waiting) {
     state.textContent =
@@ -698,7 +700,16 @@ async function renderGroup(conversationId: string): Promise<void> {
   memberList.className = "members";
   for (const member of conversation.members) {
     const item = document.createElement("li");
-    item.textContent = clean(member);
+    const text = document.createElement("span");
+    text.textContent = clean(member);
+    item.append(text);
+    if (isAdmin(conversation) && member !== session?.current?.username) {
+      item.append(
+        actionButton("Remove", `remove ${clean(member)}`, () =>
+          session!.removeMember(conversationId, member),
+        ),
+      );
+    }
     memberList.append(item);
   }
   for (const name of conversation.pending ?? []) {
@@ -714,6 +725,7 @@ async function renderGroup(conversationId: string): Promise<void> {
     memberList.append(item);
   }
   main.append(heading, memberList);
+  if (!session?.hasGroup(conversationId)) main.append(restartSection(conversation));
 
   const addForm = document.createElement("form");
   const addLabel = document.createElement("label");
@@ -782,6 +794,38 @@ async function renderGroup(conversationId: string): Promise<void> {
   });
   main.append(addForm, renameForm, inviteForm);
   screen.append(main);
+}
+
+function isAdmin(conversation: StoredConversation): boolean {
+  return !!conversation.admin && conversation.admin === session?.current?.username;
+}
+
+/** What to do when nobody lets this device into the group (decision 0027). */
+function restartSection(conversation: StoredConversation): HTMLElement {
+  const section = document.createElement("section");
+  const heading = document.createElement("h2");
+  heading.textContent = "This device is not in the encrypted group";
+  const text = document.createElement("p");
+  text.className = "hint";
+  section.append(heading, text);
+  if (!isAdmin(conversation)) {
+    text.textContent = `It joins when another member's device is online. If that does not happen, ask ${clean(
+      conversation.admin || "the admin",
+    )} to restart the encryption.`;
+    return section;
+  }
+  const last = conversation.lastChangeBy;
+  const whose =
+    last && last !== session?.current?.username
+      ? ` The last change to the group came from ${clean(last)}.`
+      : "";
+  text.textContent = `It joins when another member's device is online. If no device is left in the group, start a new one with the members above. Remove anyone who should not be in it first.${whose}`;
+  section.append(
+    actionButton("Restart encryption", "restart encryption", () =>
+      session!.restart(conversation.id),
+    ),
+  );
+  return section;
 }
 
 // --- devices ---

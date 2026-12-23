@@ -392,6 +392,18 @@ is withdrawn, the entry stays with the reason.
   restored from an old backup, whose epoch is behind its members' groups; a
   group that changes faster than a device can catch up.
 
+### P43. A conversation whose devices have all dropped its group can be used again
+
+- **Source**: decision 0027.
+- **Checked by**: `thrum-core`
+  `mls::tests::a_restart_brings_back_a_group_nobody_is_in` and
+  `a_welcome_the_server_cannot_know_is_refused`; `thrum-server`
+  `commit_order::only_the_admin_restarts_a_group_and_what_came_before_is_stale`
+  and `thrum-cli` `restart::*`, on both databases; the web e2e test "an admin
+  restarts a group nobody is in, without the member they removed".
+- **Could break under**: an admin who never comes back; a server restored
+  from a backup made before the restart.
+
 ### P27. Undelivered messages are deleted after seven days, and delivered messages are not kept
 
 - **Source**: docs/self-hosting.md:122-124; `crates/server/src/messages.rs`
