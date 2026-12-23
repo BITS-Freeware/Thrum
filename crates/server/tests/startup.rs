@@ -7,61 +7,10 @@
 
 mod common;
 
-use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-/// Start the server with `env` on a fresh SQLite database and wait for it.
-async fn start(dir: &std::path::Path, env: &[(&str, &str)]) -> (Child, String) {
-    let port = free_port();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_thrum-server"));
-    command
-        .env("THRUM_DB", dir.join("thrum.sqlite"))
-        .env("THRUM_BLOB_DIR", dir.join("blobs"))
-        .env("THRUM_PORT", port.to_string())
-        .env_remove("THRUM_WEB_DIR")
-        .env_remove("THRUM_BIND")
-        .env_remove("THRUM_IMAGE_BIND")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    for (name, value) in env {
-        command.env(name, value);
-    }
-    let mut child = command.spawn().expect("start server");
-    let base = format!("http://127.0.0.1:{port}");
-    let client = common::http_client();
-    for _ in 0..100 {
-        if client.get(format!("{base}/healthz")).send().await.is_ok() {
-            return (child, base);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    panic!("server did not come up");
-}
-
-/// Stop the server and return what it wrote to stderr.
-fn stop(mut child: Child) -> String {
-    let _ = child.kill();
-    let _ = child.wait();
-    let mut stderr = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
-    stderr
-}
+use common::{free_port, start_binary as start, stop_binary as stop};
 
 #[tokio::test]
 async fn api_paths_are_json_beside_the_web_client() {

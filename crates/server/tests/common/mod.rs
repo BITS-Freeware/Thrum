@@ -6,6 +6,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use serde_json::Value;
 use thrum_core::mls::DeviceCrypto;
 
+mod database;
+pub use database::{TestDatabase, test_database};
+
 /// An HTTP client for the tests. The tests speak plain HTTP to loopback,
 /// but reqwest builds its TLS settings anyway, and the workspace gives it
 /// no crypto provider of its own (the CLI passes one, decision 0023), so
@@ -56,10 +59,12 @@ pub fn last_resort_package(session: &Value) -> Vec<u8> {
 pub struct TestApp {
     pub base: String,
     pub client: reqwest::Client,
+    /// The SQLite file, or the PostgreSQL URL when the tests run on that.
     pub db_path: std::path::PathBuf,
     /// Directory holding the server's blob store (disk backend).
     pub blob_dir: std::path::PathBuf,
     pub state: thrum_server::state::AppState,
+    _database: TestDatabase,
     _dir: tempfile::TempDir,
 }
 
@@ -72,45 +77,30 @@ impl TestApp {
     /// Spawn a server with custom configuration. The blob directory is
     /// always redirected inside the test's temp directory so tests never
     /// write into the source tree.
-    pub async fn spawn_with(mut cfg: thrum_server::config::Config) -> Self {
+    pub async fn spawn_with(cfg: thrum_server::config::Config) -> Self {
+        Self::spawn_on(cfg, None).await
+    }
+
+    /// Spawn a server on a database that `sql`, a dump, fills first.
+    pub async fn spawn_on(mut cfg: thrum_server::config::Config, sql: Option<&str>) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         cfg.blob_dir = dir.path().join("blobs").to_string_lossy().into_owned();
-        let (db_url, db_path) = match std::env::var("THRUM_TEST_DB_URL") {
-            // Run the same suite against PostgreSQL: every test gets its
-            // own database so parallel tests cannot interfere.
-            Ok(url) => {
-                sqlx::any::install_default_drivers();
-                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let base = url
-                    .rsplit_once('/')
-                    .map(|(_, db)| db.split('?').next().unwrap_or(db))
-                    .filter(|db| !db.is_empty())
-                    .unwrap_or("thrum_test")
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect::<String>();
-                let db_name = format!("{base}_{}_{}", std::process::id(), seq);
-                let admin_url = swap_database(&url, "postgres");
-                let admin = sqlx::any::AnyPoolOptions::new()
-                    .max_connections(1)
-                    .connect(&admin_url)
-                    .await
-                    .expect("admin database");
-                sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-                    .execute(&admin)
-                    .await
-                    .expect("create test database");
-                drop(admin);
-                let db_url = swap_database(&url, &db_name);
-                let db_path = std::path::PathBuf::from(&db_url);
-                (db_url, db_path)
-            }
-            Err(_) => {
-                let db_path = dir.path().join("test.sqlite");
-                (db_path.to_string_lossy().into_owned(), db_path.clone())
-            }
-        };
+        let database = test_database(dir.path()).await;
+        let db_url = database.url.clone();
+        if let Some(sql) = sql {
+            sqlx::any::install_default_drivers();
+            let url = match db_url.contains("://") {
+                true => db_url.clone(),
+                false => format!("sqlite://{db_url}?mode=rwc"),
+            };
+            let pool = sqlx::any::AnyPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .expect("database to fill");
+            sqlx::raw_sql(sql).execute(&pool).await.expect("dump");
+            pool.close().await;
+        }
         let state = thrum_server::state::AppState::connect_database(&db_url, cfg)
             .await
             .expect("test database");
@@ -130,8 +120,9 @@ impl TestApp {
             base: format!("http://{addr}"),
             client: http_client(),
             blob_dir: dir.path().join("blobs"),
-            db_path,
+            db_path: std::path::PathBuf::from(db_url),
             state,
+            _database: database,
             _dir: dir,
         }
     }
@@ -215,16 +206,61 @@ pub async fn login(app: &TestApp, username: &str, password: &str, label: &str) -
     response.json().await.expect("session body")
 }
 
-/// Replace the database name in a connection URL.
-fn swap_database(url: &str, database: &str) -> String {
-    let (scheme, rest) = url.split_once("://").expect("url scheme");
-    let (hostpart, query) = match rest.split_once('?') {
-        Some((host, query)) => (host, Some(query)),
-        None => (rest, None),
-    };
-    let host = hostpart.split('/').next().unwrap_or(hostpart);
-    match query {
-        Some(query) => format!("{scheme}://{host}/{database}?{query}"),
-        None => format!("{scheme}://{host}/{database}"),
+/// A loopback port nothing listens on.
+pub fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Start the real server binary with `env` and wait for it. Its SQLite
+/// database and blobs live in `dir`, so starting again on the same directory
+/// is a restart.
+pub async fn start_binary(
+    dir: &std::path::Path,
+    env: &[(&str, &str)],
+) -> (std::process::Child, String) {
+    let port = free_port();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_thrum-server"));
+    command
+        .env("THRUM_DB", dir.join("thrum.sqlite"))
+        .env("THRUM_BLOB_DIR", dir.join("blobs"))
+        .env("THRUM_PORT", port.to_string())
+        .env_remove("THRUM_WEB_DIR")
+        .env_remove("THRUM_BIND")
+        .env_remove("THRUM_IMAGE_BIND")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    for (name, value) in env {
+        command.env(name, value);
     }
+    let mut child = command.spawn().expect("start server");
+    let base = format!("http://127.0.0.1:{port}");
+    let client = http_client();
+    for _ in 0..100 {
+        if client.get(format!("{base}/healthz")).send().await.is_ok() {
+            return (child, base);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("server did not come up");
+}
+
+/// Kill the server, as a crash would, and return what it wrote to stderr.
+pub fn stop_binary(mut child: std::process::Child) -> String {
+    let _ = child.kill();
+    let _ = child.wait();
+    use std::io::Read as _;
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    stderr
 }

@@ -15,6 +15,22 @@ cargo test                   # unit and integration tests
 (cd web && npm ci && npm run build)
 ```
 
+The server's and the CLI's tests use SQLite unless `THRUM_TEST_DB_URL` names
+a PostgreSQL server where they may create databases:
+
+```sh
+THRUM_TEST_DB_URL=postgres://thrum@localhost:5432/thrum_test \
+  cargo test -p thrum-server -p thrum-cli
+```
+
+`./scripts/test-container.sh` builds the Docker image and checks what the
+self-hosting guide says about it. It needs port 8080 free.
+
+A change to the schema also has to open the databases that earlier releases
+left: `crates/server/tests/upgrade.rs` loads dumps of them, and
+`crates/server/tests/fixtures/make-old-database.sh` makes a dump for a new
+release.
+
 CI runs the Rust checks, then builds the wasm package from source before the
 web build and the browser tests. Generated wasm is not committed. Please run
 the checks locally before pushing.

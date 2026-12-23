@@ -11,27 +11,31 @@ use crate::chat::Chat;
 use crate::session::{self, Session};
 use crate::ws::{RecvOptions, recv};
 
+#[path = "../../server/tests/common/database.rs"]
+mod database;
+use database::{TestDatabase, test_database};
+
 const PASSWORD: &str = "correct horse battery";
 
 struct Running {
     base: String,
     /// The server's state, so a test can play a malicious operator.
     state: thrum_server::state::AppState,
+    _database: TestDatabase,
     _dir: tempfile::TempDir,
 }
 
 impl Running {
     async fn spawn() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
-        let db_path = dir.path().join("security.sqlite");
+        let database = test_database(dir.path()).await;
         let cfg = thrum_server::config::Config {
             blob_dir: dir.path().join("blobs").to_string_lossy().into_owned(),
             ..thrum_server::config::Config::default()
         };
-        let state =
-            thrum_server::state::AppState::connect_database(&db_path.to_string_lossy(), cfg)
-                .await
-                .expect("database");
+        let state = thrum_server::state::AppState::connect_database(&database.url, cfg)
+            .await
+            .expect("database");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -45,6 +49,7 @@ impl Running {
         Self {
             base: format!("http://{addr}"),
             state,
+            _database: database,
             _dir: dir,
         }
     }

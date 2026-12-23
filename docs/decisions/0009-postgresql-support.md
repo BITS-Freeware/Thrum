@@ -40,7 +40,7 @@ set that both backends execute.
    User ids are never reused on either: PostgreSQL's identity column does
    not, and SQLite's has been `AUTOINCREMENT` since migration 0017.
 5. **The integration suite runs against both backends.**
-   `THRUM_TEST_DB_URL` redirects the whole server test suite to a
+   `THRUM_TEST_DB_URL` redirects the whole server and CLI test suites to a
    PostgreSQL URL (each test gets its own throwaway database), and CI
    runs it against a postgres:17 service container next to the SQLite
    run. Aggregate expressions are written to return BIGINT on both

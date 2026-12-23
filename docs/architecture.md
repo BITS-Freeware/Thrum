@@ -89,4 +89,6 @@ Cannot see:
 - `cargo test` covers unit and integration tests per crate.
 - End-to-end tests start a real server and drive two CLI clients through it,
   including one client that goes offline and comes back (M2 onward).
+- The server's and the CLI's tests run on both databases in CI, and the
+  container job starts the image as the self-hosting guide does.
 - From M6, Playwright tests the web client in a real browser, in CI too.
