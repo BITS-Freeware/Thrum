@@ -3,6 +3,15 @@
 
 import type { CryptoSession } from "./session";
 
+/** One socket's place in the server's stream. */
+interface Stream {
+  socket: WebSocket;
+  /** The server has sent the queue it held; what comes after it is live. */
+  live: boolean;
+  /** A message could not be applied, so nothing after it may be. */
+  stopped: boolean;
+}
+
 export class LiveConnection {
   private socket: WebSocket | null = null;
   private closed = false;
@@ -110,14 +119,14 @@ export class LiveConnection {
     socket.onopen = () => {
       this.openedAt = Date.now();
       this.drained = false;
-      this.reconnectDelayMs = 1000;
       this.onChange(true);
       socket.send(this.session.authFrame());
     };
+    const stream: Stream = { socket, live: false, stopped: false };
     socket.onmessage = (event) => {
       if (typeof event.data !== "string") return;
       const text = event.data;
-      this.processing = this.processing.then(() => this.deliver(socket, text));
+      this.processing = this.processing.then(() => this.deliver(stream, text));
     };
     socket.onclose = () => {
       if (this.socket === socket) {
@@ -136,25 +145,32 @@ export class LiveConnection {
   }
 
   /**
-   * Handle one frame: apply it, then ack it. A frame whose handling
-   * failed (or that the session could not apply yet) is left un-acked,
-   * so the server offers it again on the next connection instead of
-   * losing it. This method never rejects: the processing chain must
-   * keep flowing for later frames.
+   * Handle one frame: apply it, then ack it. A message that could not be
+   * applied yet is left un-acked and ends the connection, as in the CLI:
+   * what follows it may need it, and the next connection starts with the
+   * server's queue, in order. This method never rejects: the processing
+   * chain must keep flowing for later connections.
    */
-  private async deliver(from: WebSocket, text: string): Promise<void> {
+  private async deliver(from: Stream, text: string): Promise<void> {
+    if (from.stopped) return;
     if (isCaughtUp(text)) {
-      if (this.socket === from) this.drained = true;
+      from.live = true;
+      if (this.socket === from.socket) this.drained = true;
+      // Only now, so that a message that keeps failing is not tried
+      // again every second.
+      this.reconnectDelayMs = 1000;
       return;
     }
     try {
-      const ackId = await this.session.handleServerFrame(text);
+      const ackId = await this.session.handleServerFrame(text, from.live);
       const socket = this.socket;
       if (ackId && socket && socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: "ack", message_id: ackId }));
       }
     } catch (error) {
-      console.warn("frame failed", error);
+      console.warn("message left queued", error);
+      from.stopped = true;
+      from.socket.close();
     }
   }
 }

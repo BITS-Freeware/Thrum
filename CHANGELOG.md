@@ -62,6 +62,22 @@ state saved by 0.2.x: start every client over with fresh state (see
   was removed and added again could send into the old group before the new
   welcome arrived: nobody could read the message, and the CLI reported it as
   sent. Now that send fails, says so, and asks for a new welcome.
+- A commit and its welcome go in one request, and the server stores both or
+  neither (decision 0025). The body is the commit followed by the welcome,
+  and `?welcome=N` gives the length of the welcome. Before, the welcome was
+  a request of its own. A message another member sent in between reached the
+  new member first and was lost, and an add interrupted in between left the
+  new member unable to read anything until the adding device's next change.
+- The web client drops a message for a group it will never join, as the CLI
+  does, where it used to be offered again on every connection until it
+  expired. A message it cannot apply yet ends the connection, and the next
+  one starts with the server's queue in order.
+- Both clients download the blob of a message they have dealt with only
+  once, however many messages name it. After `409 blob_exists` they check
+  that the blob can be fetched before they send a message that names it.
+- An upload over the body limit answers with the same error code as one
+  the route itself finds too large (`message_too_large`, `too_large`, and
+  `key_package_too_large`).
 - Both clients check a downloaded attachment against the size its sender
   declared as well as its SHA-256, in one place in the core. The per-file
   key is wiped from memory after use and no longer prints in debug output.

@@ -47,8 +47,25 @@ import {
 interface Staged {
   epoch: number;
   commit: Uint8Array;
+  welcome: Uint8Array | null;
   rejoined: string[];
 }
+
+/** What `decodeServerFrame` returns. */
+type ServerFrame =
+  | { type: "auth_ok"; device_id: string }
+  | { type: "ack_ok"; message_id: string }
+  | {
+      type: "message";
+      conversation_id: string;
+      message_id: string;
+      sender_username: string;
+      payload_base64: string;
+      created_at: number;
+    };
+
+/** MLS bytes to send in an envelope of their own. */
+type MlsPart = { kind: "mls" | "welcome"; bytes: Uint8Array };
 
 /** What `prepareEnvelope` returns: the relay payload, and the blob to upload first. */
 type PreparedEnvelope = {
@@ -66,6 +83,15 @@ type DecodedEnvelope = {
 /** Downloads of a message's blob before a copy that does not match counts as never sent. */
 const BLOB_TRIES = 3;
 
+/** Blobs remembered as done with, so that the memory stays small. */
+const SPENT_BLOBS = 1024;
+
+/**
+ * Times a live message from a later epoch than its group is left queued
+ * before it is dropped (decision 0019; the CLI's `EARLY_TRIES`).
+ */
+const EARLY_TRIES = 3;
+
 /** Times one message is encrypted before the send fails, when each time a commit took the epoch first. */
 const SEND_TRIES = 5;
 
@@ -74,6 +100,10 @@ function newBlobId(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((byte, index) => byte === b[index]);
 }
 
 /** SHA-256 of some bytes, hex encoded. */
@@ -114,6 +144,10 @@ export class CryptoSession {
   caughtUp: (() => Promise<void>) | null = null;
   /** Server roster JSON per conversation, for checking commits and welcomes. */
   private rosters = new Map<string, string>();
+  /** How many times each early live message was left queued. */
+  private early = new Map<string, number>();
+  /** The blobs of payloads this page is done with (see `envelopeBytes`). */
+  private spentBlobs = new Set<string>();
   private keyPackageTarget = 2;
 
   private constructor(api: Api) {
@@ -353,9 +387,9 @@ export class CryptoSession {
     }
     await this.replaceRejoining(conversationId, toReplace, changedKeys, serverRoster);
     if (packages.length === 0) return;
-    // The welcome goes out only once the server took the commit, so nobody
-    // joins a group state that lost to another commit (decision 0018). If
-    // it lost, the next sync adds these devices again.
+    // The server stores the welcome only with the commit, so nobody joins
+    // a group state that lost to another commit (decision 0018). If it
+    // lost, the next sync adds these devices again.
     const staged = this.device.stage_add_members(conversationId, packages, rejoins) as unknown as Staged;
     if (await this.sendStaged(conversationId, staged)) {
       for (const identity of added) {
@@ -444,8 +478,16 @@ export class CryptoSession {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       let id: string | null;
       try {
-        id = await this.sendMls("mls", staged.commit, (payload) =>
-          this.api.sendCommit(conversationId, payload, staged.epoch, staged.rejoined),
+        const parts: MlsPart[] = [{ kind: "mls", bytes: staged.commit }];
+        if (staged.welcome) parts.push({ kind: "welcome", bytes: staged.welcome });
+        id = await this.sendMls(parts, ([commit, welcome]) =>
+          this.api.sendCommit(
+            conversationId,
+            commit!,
+            welcome ?? null,
+            staged.epoch,
+            staged.rejoined,
+          ),
         );
       } catch (error) {
         if (error instanceof ApiError && error.status === 0) {
@@ -469,7 +511,6 @@ export class CryptoSession {
       }
       await this.persist();
       await this.pinGroupKeys(conversationId);
-      await this.sendUnsentWelcome(conversationId);
       return true;
     }
     throw lastError;
@@ -482,68 +523,64 @@ export class CryptoSession {
     }
   }
 
-  /**
-   * Settle what an earlier change left behind: resend a commit still
-   * pending, and send the welcome of a commit the server took.
-   */
+  /** Settle what an earlier change left behind: resend a commit still pending. */
   private async settlePending(conversationId: string): Promise<void> {
     if (!this.device) throw new Error("not logged in");
     const pending = this.device.pending_commit(conversationId) as unknown as Staged | null;
     if (pending) await this.sendStaged(conversationId, pending);
-    await this.sendUnsentWelcome(conversationId);
-  }
-
-  /** Send the welcome of a confirmed commit, if one is waiting. */
-  private async sendUnsentWelcome(conversationId: string): Promise<void> {
-    if (!this.device) throw new Error("not logged in");
-    const welcome = this.device.unsent_welcome(conversationId) as unknown as Uint8Array | null;
-    if (!welcome) return;
-    await this.sendMls("welcome", welcome, (payload) =>
-      this.api.sendMessage(conversationId, payload),
-    );
-    this.device.welcome_sent(conversationId);
-    await this.persist();
   }
 
   /**
-   * Send MLS bytes with `send`, which posts one relay payload. Mirrors the
-   * CLI's `send_mls`: the bytes ride in the envelope when it fits in the
-   * relay's message limit, and go to the blob store first otherwise
-   * (decision 0023). A server whose limit is lower than the default
-   * answers 413, and the same bytes go as a blob.
+   * Send MLS bytes with `send`, which posts one relay payload for each
+   * part. Mirrors the CLI's `send_commit` and `send_message`: the bytes ride
+   * in the envelope when it fits in the relay's message limit, and go to the
+   * blob store first otherwise (decision 0023). A server whose limit is
+   * lower than the default answers 413, and the same bytes go as blobs.
    */
   private async sendMls<T>(
-    kind: "mls" | "welcome",
-    bytes: Uint8Array,
-    send: (payload: Uint8Array) => Promise<T>,
+    parts: MlsPart[],
+    send: (payloads: Uint8Array[]) => Promise<T>,
   ): Promise<T> {
-    const prepared = prepareEnvelope(kind, bytes) as unknown as PreparedEnvelope;
+    const sendAs = async (prepare: (kind: string, bytes: Uint8Array) => unknown) => {
+      const payloads: Uint8Array[] = [];
+      for (const { kind, bytes } of parts) {
+        const { payload, blob } = prepare(kind, bytes) as PreparedEnvelope;
+        if (blob) await this.storeBlob(blob);
+        payloads.push(payload);
+      }
+      return await send(payloads);
+    };
     try {
-      return await this.sendPrepared(prepared, send);
+      return await sendAs(prepareEnvelope);
     } catch (error) {
       const tooLarge =
         error instanceof ApiError && error.status === 413 && error.code === "message_too_large";
-      if (prepared.blob !== null || !tooLarge) throw error;
-      const asBlob = prepareEnvelopeAsBlob(kind, bytes) as unknown as PreparedEnvelope;
-      return await this.sendPrepared(asBlob, send);
+      if (!tooLarge) throw error;
+      return await sendAs(prepareEnvelopeAsBlob);
     }
   }
 
-  private async sendPrepared<T>(
-    prepared: PreparedEnvelope,
-    send: (payload: Uint8Array) => Promise<T>,
-  ): Promise<T> {
-    if (prepared.blob) {
-      try {
-        await this.api.uploadBlob(prepared.blob.id, prepared.blob.bytes);
-      } catch (error) {
-        // The id is the digest of the bytes, so the blob is there already:
-        // an earlier try stored it and its answer was lost.
-        const stored = error instanceof ApiError && error.status === 409;
-        if (!stored || error.code !== "blob_exists") throw error;
-      }
+  /**
+   * Upload the blob of a payload. Its id is the digest of its bytes, so an
+   * id that is taken was taken by an earlier try whose answer was lost. That
+   * try may still be storing the bytes, and a payload sent before they are
+   * there would be dropped by whoever reads it first, so the blob counts as
+   * sent only once it can be fetched. Until then this fails like a request
+   * that got no answer, which callers try again.
+   */
+  private async storeBlob(blob: { id: string; bytes: Uint8Array }): Promise<void> {
+    try {
+      await this.api.uploadBlob(blob.id, blob.bytes);
+      return;
+    } catch (error) {
+      const taken =
+        error instanceof ApiError && error.status === 409 && error.code === "blob_exists";
+      if (!taken) throw error;
     }
-    return await send(prepared.payload);
+    const stored = await this.api.fetchBlob(blob.id);
+    if (!stored || !sameBytes(stored, blob.bytes)) {
+      throw new ApiError(0, "the server is still storing the upload");
+    }
   }
 
   /**
@@ -552,10 +589,15 @@ export class CryptoSession {
    * there are none to process (the blob is gone, or every download
    * differs from the digest the sender put in the envelope); throws when
    * the blob store cannot be reached, which leaves the frame queued.
+   *
+   * MLS never sends the same bytes twice, so a blob whose payload has been
+   * dealt with is not downloaded for another one. Otherwise a few bytes
+   * from a member could make every other device download as much as a blob
+   * holds, each time.
    */
   private async envelopeBytes(envelope: DecodedEnvelope): Promise<Uint8Array | null> {
     if (envelope.data) return envelope.data;
-    if (!envelope.blob) return null;
+    if (!envelope.blob || this.spentBlobs.has(envelope.blob.id)) return null;
     for (let attempt = 0; attempt < BLOB_TRIES; attempt += 1) {
       const bytes = await this.api.fetchBlob(envelope.blob.id);
       if (bytes === null) {
@@ -737,8 +779,8 @@ export class CryptoSession {
       const epoch = this.device.group_epoch(conversationId);
       const wire = this.device.encrypt(conversationId, appBytes);
       await this.persist();
-      const id = await this.sendMls("mls", wire, (payload) =>
-        this.api.sendInEpoch(conversationId, payload, epoch),
+      const id = await this.sendMls([{ kind: "mls", bytes: wire }], ([payload]) =>
+        this.api.sendInEpoch(conversationId, payload!, epoch),
       );
       if (id !== null) {
         await this.recordOwnMessage(conversationId, id, app as Record<string, unknown>);
@@ -982,30 +1024,30 @@ export class CryptoSession {
   /**
    * Handle one WebSocket server frame. Returns the ack'd message id when
    * the frame was a message that was fully applied (the caller must send
-   * the ack), or null when there is nothing to ack — including messages
-   * that could not be applied yet, which the server will offer again on
-   * the next connection.
+   * the ack), or null when there is nothing to ack. Throws when a message
+   * could not be applied yet; the caller then connects again, and the
+   * server offers it again, in order. `live` says that the frame came after the server had sent
+   * its whole queue.
    */
-  async handleServerFrame(text: string): Promise<string | null> {
-    const frame = decodeServerFrame(text) as unknown as
-      | { type: "auth_ok"; device_id: string }
-      | { type: "ack_ok"; message_id: string }
-      | {
-          type: "message";
-          conversation_id: string;
-          message_id: string;
-          sender_username: string;
-          payload_base64: string;
-          created_at: number;
-        };
+  async handleServerFrame(text: string, live: boolean): Promise<string | null> {
+    let frame: ServerFrame;
+    try {
+      frame = decodeServerFrame(text) as unknown as ServerFrame;
+    } catch (error) {
+      console.warn("the server sent a frame this client cannot read", error);
+      return null;
+    }
     if (frame.type === "message") {
-      const applied = await this.interpret(
+      const payload = decodePayload(frame.payload_base64);
+      await this.interpret(
         frame.conversation_id,
         frame.message_id,
         frame.sender_username,
-        decodePayload(frame.payload_base64),
+        payload,
+        live,
       );
-      return applied ? frame.message_id : null;
+      this.early.delete(frame.message_id);
+      return frame.message_id;
     }
     return null;
   }
@@ -1056,28 +1098,44 @@ export class CryptoSession {
 
   /**
    * Turn one relay payload into store updates. Mirrors the CLI's
-   * `interpret`/`apply_app_message`. Returns whether the frame may be
-   * ack'd: it was applied, or it never can be (bad bytes, a refused
-   * commit), so offering it again would only replay it. False leaves it
-   * queued on the server for re-delivery after the next reconnect, which
-   * only helps a message that arrived before its group's welcome.
+   * `interpret`/`apply_app_message`. Returns once the frame may be ack'd: it
+   * was applied, or it never can be (bad bytes, a refused commit), so
+   * offering it again would only replay it. Throws to leave it queued.
    */
   private async interpret(
     conversationId: string,
     messageId: string,
     sender: string,
     payload: Uint8Array,
-  ): Promise<boolean> {
-    if (!this.device) throw new Error("not logged in");
+    live: boolean,
+  ): Promise<void> {
     const envelope = (await decodeEnvelope(payload)) as unknown as DecodedEnvelope | null;
     if (!envelope) {
       // Undecodable payload: no later state can read it, so drop it.
       console.warn("message", messageId, "has an undecodable envelope; dropped");
-      return true;
+      return;
     }
     const data = await this.envelopeBytes(envelope);
-    if (!data) return true;
-    if (envelope.kind === "welcome") {
+    if (data) {
+      await this.applyEnvelope(conversationId, messageId, sender, envelope.kind, data, live);
+    }
+    if (envelope.blob) {
+      if (this.spentBlobs.size === SPENT_BLOBS) this.spentBlobs.clear();
+      this.spentBlobs.add(envelope.blob.id);
+    }
+  }
+
+  /** Apply the MLS bytes of one envelope (see `interpret`). */
+  private async applyEnvelope(
+    conversationId: string,
+    messageId: string,
+    sender: string,
+    kind: "mls" | "welcome",
+    data: Uint8Array,
+    live: boolean,
+  ): Promise<void> {
+    if (!this.device) throw new Error("not logged in");
+    if (kind === "welcome") {
       // A welcome only counts for the conversation it arrived in, and
       // only when every member it names is on the server's roster with
       // its bound key. A refusal leaves the device unchanged, so retry
@@ -1119,16 +1177,13 @@ export class CryptoSession {
       }
       await this.ensureConversationKnown(conversationId);
       this.notify();
-      return true;
+      return;
     }
-    if (!this.device.has_group(conversationId)) {
-      // The group has not joined this device yet (its welcome is still
-      // in flight). Leave the message queued; the next connection will
-      // offer it again once the welcome has been applied.
-      console.warn("message", messageId, "arrived before its group; leaving un-acked");
-      return false;
-    }
-    const before = [...(this.device.group_members(conversationId) as unknown as string[])];
+    const members = () =>
+      this.device!.has_group(conversationId)
+        ? [...(this.device!.group_members(conversationId) as unknown as string[])]
+        : [];
+    const before = members();
     type Processed = { kind: string; sender?: string; payload?: Uint8Array; reason?: string };
     let incoming: Processed = { kind: "ignored" };
     // Commits are checked against the server's roster; a refusal leaves
@@ -1149,17 +1204,23 @@ export class CryptoSession {
         // Frames arrive in order, so a replay would fail the same way;
         // drop it like the CLI does.
         console.warn("message", messageId, "could not be applied; dropped", error);
-        return true;
+        return;
       }
       if (incoming.kind !== "rejected") break;
     }
     if (incoming.kind === "early") {
-      // From a later epoch than this device's group: a commit before it
-      // has not arrived yet (frames can come out of order). Leave it
-      // queued, as for a message that beats its welcome; the next
-      // connection offers it again after the commits before it.
-      console.warn("message", messageId, "arrived before an earlier commit; leaving un-acked");
-      return false;
+      // From a later epoch than this device's group, or for a group it is
+      // not in. Live frames can overtake each other, so the commit or the
+      // welcome before it may still be on its way. The queue comes in the
+      // order the server stored it, so what is still early there needs one
+      // that is not coming, and is dropped (decision 0019).
+      const tries = live ? (this.early.get(messageId) ?? 0) + 1 : EARLY_TRIES + 1;
+      if (tries > EARLY_TRIES) {
+        console.warn("message", messageId, "needs a commit or welcome that is not coming; dropped");
+        return;
+      }
+      this.early.set(messageId, tries);
+      throw new Error(`message ${messageId} came before a commit or welcome it needs`);
     }
     if (incoming.kind === "rejected") {
       // Refused against the server's roster even when fresh: a later
@@ -1168,19 +1229,17 @@ export class CryptoSession {
       // (decision 0020). A failed request throws and leaves it queued.
       console.warn("commit refused:", incoming.reason);
       await this.askToRejoin(conversationId, "refused a change to the group");
-      return true;
+      return;
     }
     if (incoming.kind === "commit") {
-      const after = this.device.has_group(conversationId)
-        ? [...(this.device.group_members(conversationId) as unknown as string[])]
-        : [];
+      const after = members();
       await this.persist();
       if (after.length > 0) await this.pinGroupKeys(conversationId);
       await this.noteRosterDiff(conversationId, before, after);
       this.notify();
-      return true;
+      return;
     }
-    if (incoming.kind !== "application" || !incoming.payload || !incoming.sender) return true;
+    if (incoming.kind !== "application" || !incoming.payload || !incoming.sender) return;
     // The sender is the MLS credential that signed the message. The relay's
     // label is only a hint; one that disagrees means the frame was tampered
     // with, so it is dropped.
@@ -1188,19 +1247,18 @@ export class CryptoSession {
     const author = hash > 0 ? incoming.sender.slice(0, hash) : "";
     if (!author || author.toLowerCase() !== sender.toLowerCase()) {
       console.warn("dropped a message labeled", sender, "that", incoming.sender, "sent");
-      return true;
+      return;
     }
     let app: Record<string, unknown>;
     try {
       app = (await decodeAppMessage(incoming.payload)) as unknown as Record<string, unknown>;
     } catch (error) {
       console.warn("message", messageId, "carries an unreadable app message; dropped", error);
-      return true;
+      return;
     }
     await this.applyAppMessage(conversationId, messageId, author, app);
     await this.ensureConversationKnown(conversationId);
     this.notify();
-    return true;
   }
 
   /** Apply a decrypted application message to the local store. */

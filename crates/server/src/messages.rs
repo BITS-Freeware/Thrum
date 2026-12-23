@@ -61,6 +61,23 @@ pub enum MlsEpoch {
     Message(u64),
 }
 
+/// What a client sends along with a commit.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommitExtras<'a> {
+    /// The welcome for the devices the commit adds.
+    pub welcome: Option<&'a [u8]>,
+    /// The devices it welcomes back after they asked to rejoin.
+    pub rejoined: &'a [String],
+}
+
+/// A message as stored, for the push to live connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub id: String,
+    /// The devices it was queued for.
+    pub recipients: Vec<String>,
+}
+
 /// Refuse `epoch` when a commit already took it: `expected` is the epoch
 /// after the last commit the server took, or `None` before the first.
 fn check_epoch(epoch: u64, expected: Option<i64>) -> Result<i64, ApiError> {
@@ -96,12 +113,15 @@ fn check_epoch(epoch: u64, expected: Option<i64>) -> Result<i64, ApiError> {
 /// may be encrypting to a device the commit removed, or in a group nobody
 /// else is in any more. The sender catches up and encrypts it again.
 ///
-/// `rejoined` lists devices a commit welcomes back after they asked to
-/// rejoin (decision 0020); taking the commit clears their requests, so the
-/// next member to sync does not replace them again.
+/// `commit` holds what comes with a commit: the welcome for the devices it
+/// adds, stored right after it, so nothing sent in the new epoch can come
+/// between them (decision 0025), and the devices it welcomes back after they
+/// asked to rejoin (decision 0020). Taking the commit clears their requests,
+/// so the next member to sync does not replace them again.
 ///
-/// Returns the message id and the device ids the message was queued for;
-/// no devices for a repeated commit.
+/// Returns the messages stored, in order, each with the devices it was
+/// queued for. The first is `payload`; a repeated commit is given alone and
+/// queued for nobody.
 pub async fn store_message(
     db: &AnyPool,
     conversation_id: &str,
@@ -109,11 +129,10 @@ pub async fn store_message(
     payload: &[u8],
     queue_cap: u64,
     epoch: Option<MlsEpoch>,
-    rejoined: &[String],
-) -> Result<(String, Vec<String>), ApiError> {
+    commit: CommitExtras<'_>,
+) -> Result<Vec<Stored>, ApiError> {
     let (sender_user, sender_device) = sender;
     let message_id = Uuid::new_v4().to_string();
-    let created_at = now();
     let internal = || ApiError::internal();
     let mut tx = db.begin().await.map_err(|_| internal())?;
     if queue_cap > 0 {
@@ -135,7 +154,8 @@ pub async fn store_message(
         .fetch_one(&mut *tx)
         .await
         .map_err(|_| internal())?;
-        if (queued.max(0) as u64).saturating_add(payload.len() as u64) > queue_cap {
+        let sent = payload.len() + commit.welcome.map_or(0, <[u8]>::len);
+        if (queued.max(0) as u64).saturating_add(sent as u64) > queue_cap {
             return Err(ApiError::new(
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
                 "queue_full",
@@ -172,7 +192,10 @@ pub async fn store_message(
         if last_hash.as_deref() == Some(hash.as_str())
             && let Some(last_id) = last_id
         {
-            return Ok((last_id, Vec::new()));
+            return Ok(vec![Stored {
+                id: last_id,
+                recipients: Vec::new(),
+            }]);
         }
         let epoch = check_epoch(epoch, expected)?;
         sqlx::query(
@@ -186,7 +209,7 @@ pub async fn store_message(
         .execute(&mut *tx)
         .await
         .map_err(|_| internal())?;
-        for device_id in rejoined {
+        for device_id in commit.rejoined {
             sqlx::query(
                 "DELETE FROM rejoin_requests WHERE conversation_id = $1 AND device_id = $2",
             )
@@ -197,7 +220,7 @@ pub async fn store_message(
             .map_err(|_| internal())?;
         }
     }
-    let mut recipients = sqlx::query_as::<_, (String,)>(
+    let others: Vec<String> = sqlx::query_scalar(
         "SELECT d.id FROM conversation_members m
          JOIN devices d ON d.user_id = m.user_id
          WHERE m.conversation_id = $1 AND d.revoked_at IS NULL AND d.id != $2",
@@ -207,45 +230,66 @@ pub async fn store_message(
     .fetch_all(&mut *tx)
     .await
     .map_err(|_| internal())?;
+    let mut recipients = others.clone();
     // A commit goes back to its sender too, in order with everything else,
     // so a sender whose reply was lost still learns its commit was taken
     // before any commit built on top of it.
     if matches!(epoch, Some(MlsEpoch::Commit(_))) {
-        recipients.push((sender_device.to_string(),));
+        recipients.push(sender_device.to_string());
     }
-    if recipients.is_empty() {
-        // Nobody to keep it for: the sender's is the only device here.
-        tx.commit().await.map_err(|_| internal())?;
-        return Ok((message_id, Vec::new()));
+    let mut stored = vec![Stored {
+        id: message_id,
+        recipients,
+    }];
+    let mut payloads = vec![payload];
+    if let Some(welcome) = commit.welcome {
+        stored.push(Stored {
+            id: Uuid::new_v4().to_string(),
+            recipients: others,
+        });
+        payloads.push(welcome);
     }
+    for (message, payload) in stored.iter().zip(payloads) {
+        queue_message(&mut tx, conversation_id, sender_device, message, payload)
+            .await
+            .map_err(|_| internal())?;
+    }
+    tx.commit().await.map_err(|_| internal())?;
+    Ok(stored)
+}
+
+/// Store a message and queue it for its recipients. One for nobody is not
+/// stored: the sender's is the only device there.
+async fn queue_message(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    conversation_id: &str,
+    sender_device: &str,
+    message: &Stored,
+    payload: &[u8],
+) -> Result<(), sqlx::Error> {
+    if message.recipients.is_empty() {
+        return Ok(());
+    }
+    let created_at = now();
     sqlx::query("INSERT INTO messages (id, conversation_id, sender_device, payload, created_at) VALUES ($1, $2, $3, $4, $5)")
-        .bind(&message_id)
+        .bind(&message.id)
         .bind(conversation_id)
         .bind(sender_device)
         .bind(payload)
         .bind(created_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| internal())?;
-    for (device_id,) in &recipients {
+        .execute(&mut **tx)
+        .await?;
+    for device_id in &message.recipients {
         sqlx::query(
             "INSERT INTO deliveries (message_id, device_id, queued_at) VALUES ($1, $2, $3)",
         )
-        .bind(&message_id)
+        .bind(&message.id)
         .bind(device_id)
         .bind(created_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| internal())?;
+        .execute(&mut **tx)
+        .await?;
     }
-    tx.commit().await.map_err(|_| internal())?;
-    Ok((
-        message_id,
-        recipients
-            .into_iter()
-            .map(|(device_id,)| device_id)
-            .collect(),
-    ))
+    Ok(())
 }
 
 /// Delete undelivered deliveries past their keep-time, then message rows

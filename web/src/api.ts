@@ -212,17 +212,25 @@ export class Api {
    * Send a commit built in epoch `epoch` (decision 0018). Returns the
    * message id, or null when another commit already took the epoch. The
    * server answers a resend of the last commit it took with that commit's
-   * id. `rejoined` lists devices the commit welcomes back.
+   * id. `rejoined` lists devices the commit welcomes back, and `welcome` is
+   * the payload for the devices it adds: the server stores both or neither
+   * (decision 0025).
    */
   async sendCommit(
     conversationId: string,
     payload: Uint8Array,
+    welcome: Uint8Array | null,
     epoch: number,
     rejoined: string[],
   ): Promise<string | null> {
     const query = new URLSearchParams({ commit_epoch: String(epoch) });
     if (rejoined.length > 0) query.set("rejoined", rejoined.join(","));
-    return await this.sendOrdered(conversationId, payload, query);
+    if (welcome === null) return await this.sendOrdered(conversationId, payload, query);
+    query.set("welcome", String(welcome.length));
+    const both = new Uint8Array(payload.length + welcome.length);
+    both.set(payload);
+    both.set(welcome, payload.length);
+    return await this.sendOrdered(conversationId, both, query);
   }
 
   /**

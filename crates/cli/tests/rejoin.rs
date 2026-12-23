@@ -210,6 +210,7 @@ async fn a_device_left_behind_by_a_missed_commit_is_welcomed_again() {
             &alice_session.token,
             &conv,
             &encode_envelope(&Envelope::mls(&pending.commit)),
+            None,
             pending.epoch,
             &[],
         )

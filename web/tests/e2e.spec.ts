@@ -282,18 +282,20 @@ test("an add whose commit does not get through splits nobody off the group", asy
   await expect(iris.getByText("before the add")).toBeVisible({ timeout: 20_000 });
   expect(commitUrls.some((url) => url.includes("commit_epoch=0"))).toBe(true);
 
-  // Adding hank: every commit Gina sends is lost on the way, and nothing
-  // else may go out in its place: no welcome before the commit is taken.
+  // Adding hank: every commit Gina sends is lost on the way, with the
+  // welcome that is part of it, and nothing else goes out in its place.
   const lost: string[] = [];
-  const welcomes: string[] = [];
+  const others: string[] = [];
   await gina.route("**/v1/conversations/*/messages*", async (route) => {
     const body = route.request().postData() ?? "";
-    if (body.includes('"kind":"welcome"')) welcomes.push(route.request().url());
-    if (body.includes('"kind":"mls"')) {
+    if (/[?&]commit_epoch=1&welcome=\d+$/.test(route.request().url())) {
+      expect(body).toContain('"kind":"mls"');
+      expect(body).toContain('"kind":"welcome"');
       lost.push(route.request().url());
       await route.abort("connectionreset");
       return;
     }
+    others.push(route.request().url());
     await route.continue();
   });
   await gina.getByRole("link", { name: "Details", exact: true }).click();
@@ -301,10 +303,10 @@ test("an add whose commit does not get through splits nobody off the group", asy
   await gina.getByRole("button", { name: "Add" }).click();
   await expect.poll(() => lost.length, { timeout: 20_000 }).toBeGreaterThan(0);
   await gina.waitForTimeout(1_000);
-  expect(welcomes).toEqual([]);
+  expect(others).toEqual([]);
 
-  // The network recovers. The next sync sends the pending commit again,
-  // then the welcome, and all three end up in one group.
+  // The network recovers. The next sync sends the pending commit and its
+  // welcome again, and all three end up in one group.
   await gina.unroute("**/v1/conversations/*/messages*");
   await gina.getByRole("link", { name: "Back", exact: true }).click();
   await gina.getByRole("link", { name: "Chats", exact: true }).click();

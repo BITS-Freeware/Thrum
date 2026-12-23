@@ -6,11 +6,15 @@
 mod support;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use axum::response::IntoResponse as _;
 use support::Server;
 use thrum_cli::api::Client;
 use thrum_cli::chat::Chat;
 use thrum_cli::session::{self, Session};
+use thrum_core::envelope::{BlobRef, Body, Envelope, encode_envelope};
 
 const PASSWORD: &str = "correct horse battery";
 
@@ -152,4 +156,104 @@ async fn a_blob_that_does_not_match_its_digest_is_dropped_without_blocking() {
         .expect("a bad blob does not stop the queue");
     assert!(!lines.contains("joined"), "bob saw: {lines}");
     assert!(bob.group_members(&conv).is_err(), "bob has no group");
+}
+
+/// Counts the blob requests of one method, and answers the first of them
+/// itself when `first` is given.
+fn blob_requests(
+    method: axum::http::Method,
+    first: Option<(u16, &'static str)>,
+) -> (Arc<AtomicUsize>, impl FnOnce(axum::Router) -> axum::Router) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    let layer = move |request: axum::extract::Request, next: axum::middleware::Next| {
+        let ours = *request.method() == method && request.uri().path().starts_with("/v1/blobs");
+        let before = if ours {
+            counted.fetch_add(1, Ordering::SeqCst)
+        } else {
+            1
+        };
+        async move {
+            match first {
+                Some((status, code)) if before == 0 => (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    axum::Json(serde_json::json!({ "error": code })),
+                )
+                    .into_response(),
+                _ => next.run(request).await,
+            }
+        }
+    };
+    (count, |router: axum::Router| {
+        router.layer(axum::middleware::from_fn(layer))
+    })
+}
+
+/// A member names one blob in many messages. The others download it once,
+/// whether or not its bytes are what the messages say.
+#[tokio::test]
+async fn a_blob_named_by_many_messages_is_downloaded_once() {
+    let (downloads, layer) = blob_requests(axum::http::Method::GET, None);
+    let server = Server::spawn_layered(Default::default(), layer).await;
+    let client = Client::new(server.base.clone());
+    let dir = tempfile::tempdir().expect("dir");
+    let (alice_session, alice_path) = user(&client, dir.path(), "alice").await;
+    let (bob_session, bob_path) = user(&client, dir.path(), "bob").await;
+    let alice = Chat::open(client.clone(), alice_session.clone(), &alice_path).expect("alice");
+    let bob = Chat::open(client.clone(), bob_session, &bob_path).expect("bob");
+    let conv = alice
+        .create_conversation(&["bob".into()], "")
+        .await
+        .expect("create");
+    drain(&bob).await.expect("bob joins");
+
+    let mut named = Vec::new();
+    for bytes in [b"not MLS".to_vec(), b"other bytes".to_vec()] {
+        let blob = BlobRef::for_bytes(&bytes);
+        client
+            .upload_blob(&alice_session.token, &blob.id, &bytes)
+            .await
+            .expect("upload");
+        named.push(blob);
+    }
+    named[1].sha256 = "0".repeat(64);
+    for _ in 0..5 {
+        for blob in &named {
+            let payload = encode_envelope(&Envelope::Mls(Body::Blob { blob: blob.clone() }));
+            client
+                .send_message(&alice_session.token, &conv, &payload)
+                .await
+                .expect("send");
+        }
+    }
+    let sent = alice.send_text(&conv, "still here").await.expect("send");
+    drain(&bob).await.expect("bob drains");
+    assert!(bob.find_message(&sent).is_some());
+    // The one that does not match is tried three times, once.
+    assert_eq!(downloads.load(Ordering::SeqCst), 1 + 3);
+}
+
+/// An upload whose answer was lost may still be going on when the client
+/// tries again and hears that the id is taken. The commit is not sent
+/// before the bytes are there, or the others would find nothing and drop it.
+#[tokio::test]
+async fn a_blob_still_being_stored_is_waited_for() {
+    let (uploads, layer) = blob_requests(axum::http::Method::POST, Some((409, "blob_exists")));
+    let server = Server::spawn_layered(small_limit_server(), layer).await;
+    let client = Client::new(server.base.clone());
+    let dir = tempfile::tempdir().expect("dir");
+    let (alice_session, alice_path) = user(&client, dir.path(), "alice").await;
+    let (bob_session, bob_path) = user(&client, dir.path(), "bob").await;
+    let alice = Chat::open(client.clone(), alice_session, &alice_path).expect("alice");
+    let bob = Chat::open(client.clone(), bob_session, &bob_path).expect("bob");
+    let conv = alice
+        .create_conversation(&["bob".into()], "")
+        .await
+        .expect("create");
+    assert!(uploads.load(Ordering::SeqCst) > 2, "tried again");
+    let lines = drain(&bob).await.expect("bob drains");
+    assert!(
+        lines.contains(&format!("joined {conv}")),
+        "bob saw: {lines}"
+    );
 }

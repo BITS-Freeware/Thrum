@@ -1,6 +1,7 @@
 //! HTTP error responses.
 
 use axum::Json;
+use axum::extract::rejection::BytesRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
@@ -41,6 +42,16 @@ impl ApiError {
 
     pub fn payload_too_large(code: &'static str) -> Self {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, code)
+    }
+
+    /// For a body that could not be read: `code` when it is over the
+    /// route's limit, as when the handler finds it too large itself.
+    pub fn unread_body(error: BytesRejection, code: &'static str) -> Self {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::payload_too_large(code)
+        } else {
+            Self::bad_request("bad_body")
+        }
     }
 
     pub fn too_many_requests() -> Self {

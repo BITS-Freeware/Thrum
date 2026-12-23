@@ -347,6 +347,13 @@ is withdrawn, the entry stays with the reason.
   0019); `thrum-core`
   `a_message_from_a_later_epoch_waits_for_the_commit_before_it`;
   `thrum-server` `commit_order::*` (one commit per epoch, decision 0018).
+  A new member's first messages (decision 0025): `thrum-server`
+  `commit_order::a_welcome_is_stored_with_its_commit_or_not_at_all`;
+  `thrum-cli`
+  `commit_order::a_message_that_overtakes_the_welcome_is_kept_for_later` and
+  `large_handshakes::a_blob_still_being_stored_is_waited_for`; the web e2e
+  tests "a message pushed ahead of the welcome it needs is read after it"
+  and "payloads that lead nowhere are dealt with once".
   `mls::tests::a_duplicate_is_ignored_and_the_next_message_reads` and the web
   e2e test "a message delivered twice shows once, and its sender's next one
   arrives" cover a second copy. Gap: no test in this repository drops
