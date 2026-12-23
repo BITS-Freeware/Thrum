@@ -47,6 +47,11 @@ export async function openConversation(page: Page, label: string): Promise<void>
   // Click the conversation link directly (no "Chats" nav link in current UI)
   await page.getByRole("link", { name: label, exact: true }).click();
   await expect(page.getByRole("heading", { name: label }).first()).toBeVisible();
+  // Listed is not joined yet: wait until a member's device let this one in.
+  await expect(page.getByLabel("message text")).toBeVisible();
+  await expect(page.getByText(/^Waiting for another member's device/)).toHaveCount(0, {
+    timeout: 20_000,
+  });
 }
 
 /** Start a named group from the chat list and wait until its page shows. */
