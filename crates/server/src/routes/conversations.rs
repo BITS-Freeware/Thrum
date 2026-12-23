@@ -212,9 +212,6 @@ pub async fn send_message(
             created_at: crate::accounts::now(),
         },
     );
-    // Opportunistically drop expired undelivered messages.
-    let keep_older_than = crate::accounts::now() - state.cfg.queue_ttl_seconds;
-    let _ = messages::cleanup_expired(&state.db, keep_older_than).await;
     Ok((StatusCode::CREATED, Json(json!({ "id": message_id }))))
 }
 

@@ -344,9 +344,11 @@ is withdrawn, the entry stays with the reason.
 
 - **Source**: docs/self-hosting.md:122-124; `crates/server/src/messages.rs`
   (`cleanup_expired`).
-- **Checked by**: Partial. `thrum-server` `ws::expired_undelivered_messages_are_dropped`.
-  Gap: nothing checks that a delivered message's row is gone after the next
-  sweep.
+- **Checked by**: `thrum-server` `ws::expired_undelivered_messages_are_dropped`;
+  `retention::a_message_goes_when_its_last_recipient_has_it`,
+  `acknowledgements_at_once_leave_no_message`,
+  `a_message_to_nobody_is_not_stored` and
+  `expired_and_orphaned_messages_are_swept`, on both databases.
 
 ### P28. Clients drop MLS messages they cannot process instead of failing
 
@@ -374,12 +376,15 @@ is withdrawn, the entry stays with the reason.
 ### P31. Export holds everything the server knows about the account, and payloads stay ciphertext
 
 - **Source**: decision 0010 (Export).
-- **Checked by**: Partial. `thrum-server` `account::export_empty_account`,
+- **Checked by**: `thrum-server` `export::an_export_holds_everything_the_server_stores`
+  (an account that has used every feature, column by column) and
+  `every_column_is_exported_or_has_a_reason` (a table or column added later
+  fails until it is listed), on both databases; `account::export_empty_account`,
   `export_requires_auth`;
   `membership_policy::an_export_holds_only_the_callers_own_traffic` and
-  `an_export_holds_what_the_caller_sent_in_a_conversation_they_left`. Gap: no test exports an account with devices,
-  conversations, messages and blobs and compares it with the database.
-- **Could break under**: a table added later and missed by the export.
+  `an_export_holds_what_the_caller_sent_in_a_conversation_they_left`.
+- **Could break under**: a write that lands between the pages of messages
+  (documented in decision 0010).
 
 ### P32. Account deletion removes everything listed in decision 0010 and needs the password
 

@@ -35,7 +35,10 @@ set that both backends execute.
 4. **Case-insensitive usernames behave identically.** Lookups use
    `lower(username) = lower($1)` on both backends; PostgreSQL enforces
    uniqueness with an expression index, SQLite with `COLLATE NOCASE`
-   (plus an expression index for seeking).
+   (plus an expression index for seeking, which was missing until
+   migration 0017).
+   User ids are never reused on either: PostgreSQL's identity column does
+   not, and SQLite's has been `AUTOINCREMENT` since migration 0017.
 5. **The integration suite runs against both backends.**
    `THRUM_TEST_DB_URL` redirects the whole server test suite to a
    PostgreSQL URL (each test gets its own throwaway database), and CI
@@ -50,5 +53,9 @@ set that both backends execute.
   managed offerings) through one environment variable.
 - Every runtime query must stay portable; the PostgreSQL CI job fails
   when a change introduces SQLite-only SQL.
+- SQLite cannot change most constraints in place, so such a migration
+  rebuilds the table. SQLite's migrations therefore run on a connection of
+  their own with foreign keys off (dropping the old table would otherwise
+  cascade), and startup fails if a reference is broken afterwards.
 - SQLite migrations may only be edited while no deployed database exists
   (checksum validation); the 0.1.0 release is the cut-off.

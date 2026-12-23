@@ -14,148 +14,20 @@ use crate::auth;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// `GET /v1/account/export` — download everything the server knows about the
-/// caller as a single JSON document.  Message payloads are ciphertext.
+/// `GET /v1/account/export`: everything the server knows about the caller
+/// as a single JSON document. Message payloads are ciphertext.
+///
+/// Everything but the messages is read in one transaction that sees one
+/// state of the database, so the parts agree with each other. The messages
+/// can be many, so they are streamed a page at a time after it: those that
+/// were stored when the export began, less any that are delivered or expire
+/// while it downloads.
 pub async fn export(
     state: AppState,
     authed: auth::AuthedDevice,
 ) -> Result<impl IntoResponse, ApiError> {
     let user_id = authed.user_id;
-    let db = &state.db;
-
-    // Account info.
-    let user_row = sqlx::query("SELECT id, username, created_at FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_one(db)
-        .await?;
-    let account = json!({
-        "id": user_row.get::<i64, _>("id"),
-        "username": user_row.get::<String, _>("username"),
-        "created_at": user_row.get::<i64, _>("created_at"),
-    });
-
-    // Devices.
-    let devices_rows =
-        sqlx::query("SELECT id, label, created_at, revoked_at FROM devices WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_all(db)
-            .await?;
-    let devices: Vec<serde_json::Value> = devices_rows
-        .iter()
-        .map(|r| {
-            json!({
-                "id": r.get::<String, _>("id"),
-                "label": r.get::<String, _>("label"),
-                "created_at": r.get::<i64, _>("created_at"),
-                "revoked_at": r.try_get::<Option<i64>, _>("revoked_at").ok().flatten(),
-            })
-        })
-        .collect();
-
-    // Conversations the user belongs to.
-    let conv_rows = sqlx::query(
-        r#"
-        SELECT c.id, c.name, c.created_at, cm.joined_at
-        FROM conversations c
-        JOIN conversation_members cm ON cm.conversation_id = c.id
-        WHERE cm.user_id = $1
-        ORDER BY c.created_at
-        "#,
-    )
-    .bind(user_id)
-    .fetch_all(db)
-    .await?;
-
-    let mut conversations = Vec::new();
-    for conv in &conv_rows {
-        let conv_id: String = conv.get("id");
-        let name: String = conv.get("name");
-        let created_at: i64 = conv.get("created_at");
-        let joined_at: i64 = conv.get("joined_at");
-
-        // Members list (usernames).
-        let members = sqlx::query(
-            r#"
-            SELECT u.username
-            FROM conversation_members cm2
-            JOIN users u ON u.id = cm2.user_id
-            WHERE cm2.conversation_id = $1
-            ORDER BY cm2.joined_at
-            "#,
-        )
-        .bind(&conv_id)
-        .fetch_all(db)
-        .await?;
-        let members_list: Vec<String> = members.iter().map(|r| r.get("username")).collect();
-
-        // Requests by this account's devices to be welcomed again.
-        let rejoin_rows = sqlx::query(
-            "SELECT r.device_id, r.requested_at FROM rejoin_requests r
-             JOIN devices d ON d.id = r.device_id
-             WHERE r.conversation_id = $1 AND d.user_id = $2 ORDER BY r.requested_at",
-        )
-        .bind(&conv_id)
-        .bind(user_id)
-        .fetch_all(db)
-        .await?;
-        let rejoin_requests: Vec<serde_json::Value> = rejoin_rows
-            .iter()
-            .map(|r| {
-                json!({
-                    "device_id": r.get::<String, _>("device_id"),
-                    "requested_at": r.get::<i64, _>("requested_at"),
-                })
-            })
-            .collect();
-
-        // Owner.
-        let owner = sqlx::query(
-            "SELECT u.username FROM conversations c2 JOIN users u ON u.id = c2.owner_user_id WHERE c2.id = $1",
-        )
-        .bind(&conv_id)
-        .fetch_optional(db)
-        .await?
-        .map(|r| r.get::<String, _>("username"));
-
-        conversations.push(json!({
-            "id": conv_id,
-            "name": name,
-            "created_at": created_at,
-            "joined_at": joined_at,
-            "members": members_list,
-            "owner": owner,
-            "rejoin_requests": rejoin_requests,
-        }));
-    }
-
-    // Blob records.
-    let blob_rows = sqlx::query(
-        r#"SELECT id, size, created_at, expires_at FROM blobs WHERE uploader_id = $1 ORDER BY created_at"#,
-    )
-    .bind(user_id)
-    .fetch_all(db)
-    .await?;
-    let blobs: Vec<serde_json::Value> = blob_rows
-        .iter()
-        .map(|r| {
-            json!({
-                "id": r.get::<String, _>("id"),
-                "size": r.get::<i64, _>("size"),
-                "created_at": r.get::<i64, _>("created_at"),
-                "expires_at": r.try_get::<Option<i64>, _>("expires_at").ok().flatten(),
-            })
-        })
-        .collect();
-
-    let document = json!({
-        "format": "thrum-export",
-        "version": 1,
-        "exported_at": accounts::now(),
-        "account": account,
-        "devices": devices,
-        "conversations": conversations,
-        "blobs": blobs,
-    });
+    let (document, until) = export_records(&state, user_id).await?;
     // The messages go last, one page at a time, so a long history is never
     // held in memory at once.
     let mut head = serde_json::to_string(&document).map_err(|_| ApiError::internal())?;
@@ -166,11 +38,12 @@ pub async fn export(
             state,
             user_id,
             after: None,
+            until,
             first: true,
         }),
         |cursor| async move {
             let mut cursor = cursor?;
-            match export_page(&cursor.state, cursor.user_id, cursor.after).await {
+            match export_page(&cursor).await {
                 Err(error) => {
                     eprintln!("export page failed: {error}");
                     Some((Err(std::io::Error::other("export failed")), None))
@@ -211,6 +84,247 @@ pub async fn export(
     ))
 }
 
+/// Every part of the export but the messages, and the insertion order of
+/// the newest message stored at that moment.
+async fn export_records(
+    state: &AppState,
+    user_id: i64,
+) -> Result<(serde_json::Value, i64), ApiError> {
+    let mut tx = state.db.begin().await?;
+    // SQLite reads one snapshot for a whole transaction; PostgreSQL does
+    // when asked.
+    if state.backend == crate::db::Backend::Postgres {
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let user_row = sqlx::query("SELECT id, username, created_at FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let account = json!({
+        "id": user_row.get::<i64, _>("id"),
+        "username": user_row.get::<String, _>("username"),
+        "created_at": user_row.get::<i64, _>("created_at"),
+    });
+
+    let devices: Vec<serde_json::Value> = sqlx::query(
+        "SELECT id, label, created_at, revoked_at, signature_key FROM devices
+         WHERE user_id = $1 ORDER BY created_at, id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(|r| {
+        json!({
+            "id": r.get::<String, _>("id"),
+            "label": r.get::<String, _>("label"),
+            "created_at": r.get::<i64, _>("created_at"),
+            "revoked_at": r.get::<Option<i64>, _>("revoked_at"),
+            "signature_key": r
+                .get::<Option<Vec<u8>>, _>("signature_key")
+                .map(|key| STANDARD.encode(key)),
+        })
+    })
+    .collect();
+
+    let key_packages: Vec<serde_json::Value> = sqlx::query(
+        "SELECT kp.id, kp.device_id, kp.created_at, kp.last_resort FROM key_packages kp
+         JOIN devices d ON d.id = kp.device_id
+         WHERE d.user_id = $1 ORDER BY kp.created_at, kp.id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(|r| {
+        json!({
+            "id": r.get::<String, _>("id"),
+            "device_id": r.get::<String, _>("device_id"),
+            "created_at": r.get::<i64, _>("created_at"),
+            "last_resort": r.get::<i64, _>("last_resort") != 0,
+        })
+    })
+    .collect();
+
+    let key_package_uploads: Vec<serde_json::Value> = sqlx::query(
+        "SELECT k.device_id, k.content_hash, k.uploaded_at FROM key_package_uploads k
+         JOIN devices d ON d.id = k.device_id
+         WHERE d.user_id = $1 ORDER BY k.uploaded_at, k.content_hash",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(|r| {
+        json!({
+            "device_id": r.get::<String, _>("device_id"),
+            "sha256": r.get::<String, _>("content_hash"),
+            "uploaded_at": r.get::<i64, _>("uploaded_at"),
+        })
+    })
+    .collect();
+
+    let conv_rows = sqlx::query(
+        "SELECT c.id, c.name, c.created_at, cm.joined_at, u.username AS owner
+         FROM conversations c
+         JOIN conversation_members cm ON cm.conversation_id = c.id
+         LEFT JOIN users u ON u.id = c.owner_user_id
+         WHERE cm.user_id = $1
+         ORDER BY c.created_at, c.id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut conversations = Vec::new();
+    for conv in &conv_rows {
+        let conv_id: String = conv.get("id");
+        let members: Vec<String> = sqlx::query_scalar(
+            "SELECT u.username FROM conversation_members cm
+             JOIN users u ON u.id = cm.user_id
+             WHERE cm.conversation_id = $1 ORDER BY cm.join_seq, cm.user_id",
+        )
+        .bind(&conv_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        // Requests by this account's devices to be welcomed again.
+        let rejoin_requests: Vec<serde_json::Value> = sqlx::query(
+            "SELECT r.device_id, r.requested_at FROM rejoin_requests r
+             JOIN devices d ON d.id = r.device_id
+             WHERE r.conversation_id = $1 AND d.user_id = $2 ORDER BY r.requested_at",
+        )
+        .bind(&conv_id)
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(|r| {
+            json!({
+                "device_id": r.get::<String, _>("device_id"),
+                "requested_at": r.get::<i64, _>("requested_at"),
+            })
+        })
+        .collect();
+        conversations.push(json!({
+            "id": conv_id,
+            "name": conv.get::<String, _>("name"),
+            "created_at": conv.get::<i64, _>("created_at"),
+            "joined_at": conv.get::<i64, _>("joined_at"),
+            "members": members,
+            "owner": conv.get::<Option<String>, _>("owner"),
+            "rejoin_requests": rejoin_requests,
+        }));
+    }
+
+    let removals: Vec<serde_json::Value> = sqlx::query(
+        "SELECT conversation_id, removed_at FROM conversation_removals
+         WHERE user_id = $1 ORDER BY removed_at, conversation_id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(|r| {
+        json!({
+            "conversation_id": r.get::<String, _>("conversation_id"),
+            "removed_at": r.get::<i64, _>("removed_at"),
+        })
+    })
+    .collect();
+
+    let invites: Vec<serde_json::Value> = sqlx::query(
+        "SELECT id, conversation_id, created_at, expires_at, revoked_at, max_uses, use_count
+         FROM invites WHERE created_by = $1 ORDER BY created_at, id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(|r| {
+        json!({
+            "id": r.get::<String, _>("id"),
+            "conversation_id": r.get::<String, _>("conversation_id"),
+            "created_at": r.get::<i64, _>("created_at"),
+            "expires_at": r.get::<Option<i64>, _>("expires_at"),
+            "revoked_at": r.get::<Option<i64>, _>("revoked_at"),
+            "max_uses": r.get::<Option<i64>, _>("max_uses"),
+            "use_count": r.get::<i64, _>("use_count"),
+        })
+    })
+    .collect();
+
+    let blocks: Vec<serde_json::Value> = sqlx::query(
+        "SELECT u.username, b.created_at FROM blocks b
+         JOIN users u ON u.id = b.blocked_user_id
+         WHERE b.user_id = $1 ORDER BY b.created_at, u.username",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(|r| {
+        json!({
+            "username": r.get::<String, _>("username"),
+            "created_at": r.get::<i64, _>("created_at"),
+        })
+    })
+    .collect();
+
+    let blobs: Vec<serde_json::Value> = sqlx::query(
+        "SELECT id, size, created_at, expires_at FROM blobs
+         WHERE uploader_id = $1 ORDER BY created_at, id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(|r| {
+        json!({
+            "id": r.get::<String, _>("id"),
+            "size": r.get::<i64, _>("size"),
+            "created_at": r.get::<i64, _>("created_at"),
+            "expires_at": r.get::<i64, _>("expires_at"),
+        })
+    })
+    .collect();
+
+    let order = message_order(state.backend);
+    let until: i64 = sqlx::query_scalar(&format!(
+        "SELECT CAST(COALESCE(MAX({order}), 0) AS BIGINT) FROM messages m"
+    ))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok((
+        json!({
+            "format": "thrum-export",
+            "version": 2,
+            "exported_at": accounts::now(),
+            "account": account,
+            "devices": devices,
+            "key_packages": key_packages,
+            "key_package_uploads": key_package_uploads,
+            "conversations": conversations,
+            "removals": removals,
+            "invites": invites,
+            "blocks": blocks,
+            "blobs": blobs,
+        }),
+        until,
+    ))
+}
+
+/// The column that holds a message's insertion order.
+fn message_order(backend: crate::db::Backend) -> &'static str {
+    match backend {
+        crate::db::Backend::Sqlite => "m.rowid",
+        crate::db::Backend::Postgres => "m.seq",
+    }
+}
+
 /// Messages an export loads at once.
 const EXPORT_PAGE: i64 = 100;
 
@@ -219,28 +333,29 @@ struct ExportCursor {
     state: AppState,
     user_id: i64,
     after: Option<(i64, i64)>,
+    /// Insertion order of the newest message when the export began. SQLite
+    /// gives a deleted newest message's place to the next one stored, so a
+    /// message sent during the download can still appear; it is the
+    /// caller's own traffic either way.
+    until: i64,
     first: bool,
 }
 
 /// One page of the messages the caller sent or was sent (not what others
-/// were sent before the caller joined), oldest first, after `after`. What
-/// the caller sent counts even in a conversation they have since left: the
-/// server keeps it until the others have it (decision 0016).
+/// were sent before the caller joined), oldest first, after the cursor.
+/// What the caller sent counts even in a conversation they have since left:
+/// the server keeps it until the others have it (decision 0016). Each comes
+/// with its deliveries to the caller's own devices.
 async fn export_page(
-    state: &AppState,
-    user_id: i64,
-    after: Option<(i64, i64)>,
+    cursor: &ExportCursor,
 ) -> Result<(Vec<serde_json::Value>, Option<(i64, i64)>), sqlx::Error> {
-    let tiebreak = match state.backend {
-        crate::db::Backend::Sqlite => "m.rowid",
-        crate::db::Backend::Postgres => "m.seq",
-    };
-    let (after_time, after_order) = after.unwrap_or((i64::MIN, i64::MIN));
+    let order = message_order(cursor.state.backend);
+    let (after_time, after_order) = cursor.after.unwrap_or((i64::MIN, i64::MIN));
     let rows = sqlx::query(&format!(
         r#"
         SELECT m.id, m.conversation_id, m.created_at, m.payload,
                COALESCE(m.sender_name, u.username) AS sender_name,
-               CAST({tiebreak} AS BIGINT) AS ord
+               CAST({order} AS BIGINT) AS ord
         FROM messages m
         JOIN devices d ON d.id = m.sender_device
         JOIN users u ON u.id = d.user_id
@@ -252,33 +367,52 @@ async fn export_page(
                   WHERE dl.message_id = m.id AND mine.user_id = $1
               )
           )
-          AND (m.created_at > $2 OR (m.created_at = $2 AND {tiebreak} > $3))
-        ORDER BY m.created_at, {tiebreak}
+          AND (m.created_at > $2 OR (m.created_at = $2 AND {order} > $3))
+          AND {order} <= $5
+        ORDER BY m.created_at, {order}
         LIMIT $4
         "#
     ))
-    .bind(user_id)
+    .bind(cursor.user_id)
     .bind(after_time)
     .bind(after_order)
     .bind(EXPORT_PAGE)
-    .fetch_all(&state.db)
+    .bind(cursor.until)
+    .fetch_all(&cursor.state.db)
     .await?;
     let next = rows
         .last()
         .map(|row| (row.get::<i64, _>("created_at"), row.get::<i64, _>("ord")));
-    let page = rows
+    let mut page = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id: String = row.get("id");
+        let deliveries: Vec<serde_json::Value> = sqlx::query(
+            "SELECT dl.device_id, dl.queued_at, dl.delivered_at FROM deliveries dl
+             JOIN devices d ON d.id = dl.device_id
+             WHERE dl.message_id = $1 AND d.user_id = $2 ORDER BY dl.device_id",
+        )
+        .bind(&id)
+        .bind(cursor.user_id)
+        .fetch_all(&cursor.state.db)
+        .await?
         .iter()
-        .map(|row| {
-            let payload: Vec<u8> = row.get("payload");
+        .map(|r| {
             json!({
-                "id": row.get::<String, _>("id"),
-                "conversation_id": row.get::<String, _>("conversation_id"),
-                "sender": row.get::<String, _>("sender_name"),
-                "created_at": row.get::<i64, _>("created_at"),
-                "payload": STANDARD.encode(payload),
+                "device_id": r.get::<String, _>("device_id"),
+                "queued_at": r.get::<i64, _>("queued_at"),
+                "delivered_at": r.get::<Option<i64>, _>("delivered_at"),
             })
         })
         .collect();
+        page.push(json!({
+            "id": id,
+            "conversation_id": row.get::<String, _>("conversation_id"),
+            "sender": row.get::<String, _>("sender_name"),
+            "created_at": row.get::<i64, _>("created_at"),
+            "payload": STANDARD.encode(row.get::<Vec<u8>, _>("payload")),
+            "deliveries": deliveries,
+        }));
+    }
     Ok((page, next))
 }
 

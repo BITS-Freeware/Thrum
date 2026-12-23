@@ -79,15 +79,20 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, place: PendingAut
         state.hub.remove(&authed.device_id, connection_id);
         return;
     }
-    // Drop messages nobody can still fetch, then send what is left one
-    // page at a time, so a long backlog is never held in memory at once.
+    // Send what has not expired one page at a time, so a long backlog is
+    // never held in memory at once.
     let keep_older_than = now() - state.cfg.queue_ttl_seconds;
-    let _ = messages::cleanup_expired(&state.db, keep_older_than).await;
     let mut cursor = None;
     let mut complete = false;
     loop {
-        let Ok((page, next)) =
-            messages::undelivered_page(&state.db, state.backend, &authed.device_id, cursor).await
+        let Ok((page, next)) = messages::undelivered_page(
+            &state.db,
+            state.backend,
+            &authed.device_id,
+            keep_older_than,
+            cursor,
+        )
+        .await
         else {
             break;
         };
