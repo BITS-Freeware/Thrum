@@ -55,6 +55,10 @@ state saved by 0.2.x: start every client over with fresh state (see
 
 ### Fixed
 
+- `serde_json` is updated to 1.0.157 for RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650. Thrum was not exposed: only the server enables the
+  feature they concern, and it never parses untrusted input into the types
+  they affect.
 - On SQLite, a new account no longer gets the id of the newest account
   after it is deleted, and name lookups use an index, as on PostgreSQL. The
   migration rebuilds the `users` table (decision 0009, #27).
