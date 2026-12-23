@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { PASSWORD, createGroup, openConversation, register, send } from "./helpers";
+import { PASSWORD, accept, createGroup, openConversation, register, send } from "./helpers";
 
 const ALICE = "alice";
 const BOB = "bob";
@@ -36,6 +36,11 @@ test("two users chat live, form a group, and share an encrypted attachment", asy
   await alice.getByRole("button", { name: "Create" }).click();
   // The DM is unnamed, so it is labeled by the other member's username.
   await expect(alice.getByRole("heading", { name: BOB, exact: true })).toBeVisible();
+
+  // They are new to each other, so bob is asked, and reads what alice sends
+  // once he has accepted.
+  await expect(alice.getByText(`Waiting for ${BOB} to join`)).toBeVisible();
+  await accept(bob, ALICE);
 
   await alice.getByLabel("message text").fill("hello bob");
   await alice.getByRole("button", { name: "Send" }).click();
@@ -167,6 +172,8 @@ test("messages that can never be read are dropped, not replayed", async ({
       data: { members: ["dave"], name: "junk" },
     })
   ).json();
+  await accept(page, "mallory");
+  await expect(page.getByRole("link", { name: "junk", exact: true })).toBeVisible();
   const junk = [
     "not an envelope",
     '{"kind":"mls","data":"%%%"}',
@@ -219,6 +226,7 @@ test("peer text that changes direction is shown escaped", async ({ browser }) =>
   await erin.getByLabel("Members (comma-separated usernames)").fill("frank");
   await erin.getByRole("button", { name: "Create" }).click();
   await expect(erin.getByRole("heading", { name: "frank", exact: true })).toBeVisible();
+  await accept(frank, "erin");
 
   // A right-to-left override would show "pay ‮etanod" as "pay donate",
   // and "invoice‮fdp.exe" as "invoiceexe.pdf".
@@ -273,6 +281,7 @@ test("an add whose commit does not get through splits nobody off the group", asy
   await gina.getByLabel("Group name (optional)").fill("trio");
   await gina.getByRole("button", { name: "Create" }).click();
   await expect(gina.getByRole("heading", { name: "trio", exact: true })).toBeVisible();
+  await accept(iris, "gina");
   await expect(iris.getByRole("link", { name: "trio", exact: true })).toBeVisible({
     timeout: 20_000,
   });
@@ -301,6 +310,7 @@ test("an add whose commit does not get through splits nobody off the group", asy
   await gina.getByRole("link", { name: "Details", exact: true }).click();
   await gina.getByLabel("Add member by username").fill("hank");
   await gina.getByRole("button", { name: "Add" }).click();
+  await accept(hank, "gina");
   await expect.poll(() => lost.length, { timeout: 20_000 }).toBeGreaterThan(0);
   await gina.waitForTimeout(1_000);
   expect(others).toEqual([]);
@@ -336,6 +346,7 @@ test("a message overtaken by a change to the group is encrypted again", async ({
   await register(kurt, "kurt");
   await register(lena, "lena");
   await createGroup(jane, "overtaken", ["kurt"]);
+  await accept(kurt, "jane");
   await expect(kurt.getByRole("link", { name: "overtaken", exact: true })).toBeVisible({
     timeout: 20_000,
   });
@@ -360,6 +371,7 @@ test("a message overtaken by a change to the group is encrypted again", async ({
   await jane.getByRole("link", { name: "Details", exact: true }).click();
   await jane.getByLabel("Add member by username").fill("lena");
   await jane.getByRole("button", { name: "Add" }).click();
+  await accept(lena, "jane");
   await expect(lena.getByRole("link", { name: "overtaken", exact: true })).toBeVisible({
     timeout: 20_000,
   });
@@ -383,6 +395,10 @@ test("a member added back does not send into the group they were removed from", 
   const [mona, nils] = await Promise.all(contexts.map((context) => context.newPage()));
   await register(mona, "mona");
   await register(nils, "nils");
+  // They keep another conversation, so adding him back takes no request.
+  await createGroup(mona, "lasting", ["nils"]);
+  await accept(nils, "mona");
+  await mona.getByRole("link", { name: "Chats", exact: true }).click();
   await createGroup(mona, "revolving", ["nils"]);
   await expect(nils.getByRole("link", { name: "revolving", exact: true })).toBeVisible({
     timeout: 20_000,
@@ -397,15 +413,16 @@ test("a member added back does not send into the group they were removed from", 
     })
   ).json();
   const headers = { authorization: `Bearer ${session.token}` };
-  const [conversation] = await (await request.get("/v1/conversations", { headers })).json();
+  const revolving = async () =>
+    (await (await request.get("/v1/conversations", { headers })).json()).find(
+      (entry: { name: string }) => entry.name === "revolving",
+    );
+  const conversation = await revolving();
   const members = `/v1/conversations/${conversation.id}/members`;
   expect((await request.delete(`${members}/nils`, { headers })).status()).toBe(204);
   await mona.getByRole("link", { name: "Chats", exact: true }).click();
   await expect
-    .poll(async () => {
-      const [entry] = await (await request.get("/v1/conversations", { headers })).json();
-      return entry.epoch;
-    })
+    .poll(async () => (await revolving()).epoch)
     .toBeGreaterThan(conversation.epoch);
 
   // The server lists him again, but nobody has brought his device back in.

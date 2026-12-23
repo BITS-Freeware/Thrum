@@ -84,6 +84,7 @@ async fn a_device_restored_from_an_old_backup_can_still_be_invited() {
     let bob = Chat::open(client.clone(), session, &bob_path).expect("reopen");
     bob.top_up_key_packages().await.expect("key packages");
 
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await

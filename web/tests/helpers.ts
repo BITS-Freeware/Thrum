@@ -58,6 +58,13 @@ export async function createGroup(page: Page, name: string, members: string[]): 
   await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
 }
 
+/** On an open chat list, wait for `from`'s request to join and accept it. */
+export async function accept(page: Page, from: string): Promise<void> {
+  await page
+    .getByRole("button", { name: `accept the request from ${from}` })
+    .click({ timeout: 20_000 });
+}
+
 /** Type a message on an open conversation and press Send. */
 export async function send(page: Page, text: string): Promise<void> {
   await page.getByLabel("message text").fill(text);

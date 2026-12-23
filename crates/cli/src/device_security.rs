@@ -14,6 +14,9 @@ use crate::ws::{RecvOptions, recv};
 #[path = "../../server/tests/common/database.rs"]
 mod database;
 use database::{TestDatabase, test_database};
+#[path = "../tests/support/introduce.rs"]
+mod introduce;
+use introduce::introduce;
 
 const PASSWORD: &str = "correct horse battery";
 
@@ -101,6 +104,7 @@ async fn a_new_device_is_not_added_until_it_is_trusted() {
     let (bob_session, bob_path) = login(&client, dir, "bob", "phone").await;
     let alice = Chat::open(client.clone(), alice_session, &alice_path).expect("alice");
     let bob = Chat::open(client.clone(), bob_session, &bob_path).expect("bob");
+    introduce(&server.state.db).await;
     let conversation = alice
         .create_conversation(&["bob".into()], "")
         .await
@@ -154,6 +158,7 @@ async fn a_revoked_device_cannot_read_messages_sent_afterwards() {
     let (bob_session, bob_path) = login(&client, dir, "bob", "phone").await;
     let alice = Chat::open(client.clone(), alice_session.clone(), &alice_path).expect("alice");
     let bob = Chat::open(client.clone(), bob_session, &bob_path).expect("bob");
+    introduce(&server.state.db).await;
     let conversation = alice
         .create_conversation(&["bob".into()], "")
         .await
@@ -226,6 +231,7 @@ async fn a_known_device_with_another_key_is_not_added() {
     let (phone_session, _) = login(&client, dir, "bob", "phone").await;
     let phone = format!("bob#{}", phone_session.device_id);
     let alice = Chat::open(client.clone(), alice_session, &alice_path).expect("alice");
+    introduce(&server.state.db).await;
     let first = alice
         .create_conversation(&["bob".into()], "")
         .await

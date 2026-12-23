@@ -8,6 +8,7 @@ pub mod devices;
 pub mod invites;
 pub mod keypackages;
 pub mod members;
+pub mod requests;
 pub mod ws;
 
 use axum::Json;
@@ -100,7 +101,16 @@ pub fn routes(state: AppState) -> Router {
             post(invites::revoke),
         )
         .route("/v1/invites/redeem", post(invites::redeem))
-        .route("/v1/blocks", post(blocks::block))
+        .route("/v1/requests", get(requests::list))
+        .route(
+            "/v1/requests/{conversation_id}/accept",
+            post(requests::accept),
+        )
+        .route(
+            "/v1/requests/{conversation_id}/decline",
+            post(requests::decline),
+        )
+        .route("/v1/blocks", get(blocks::list).post(blocks::block))
         .route("/v1/blocks/{username}", delete(blocks::unblock))
         // The upload cap lives in the handler so it can answer with the
         // stable `too_large` error code; the body limit only has to sit

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{TestApp, login, register};
+use common::{TestApp, accept_requests, login, register};
 use serde_json::{Value, json};
 
 const PW: &str = "long enough password";
@@ -26,6 +26,7 @@ async fn conversation(app: &TestApp, alice: &Value, members: &[&str]) -> String 
         .await
         .unwrap();
     assert_eq!(response.status(), 201);
+    accept_requests(app).await;
     response.json::<Value>().await.unwrap()["id"]
         .as_str()
         .unwrap()

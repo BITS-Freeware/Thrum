@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{TestApp, key_package, login, register};
+use common::{TestApp, accept_requests, key_package, login, register};
 use serde_json::{Value, json};
 
 const PW: &str = "long enough password";
@@ -133,6 +133,21 @@ fn routes() -> Vec<(&'static str, &'static str, Value, Outsider)> {
             json!({ "token": "not a token" }),
             NotFound,
         ),
+        ("GET", "/v1/requests", none.clone(), OwnOnly),
+        (
+            "POST",
+            "/v1/requests/{conversation_id}/accept",
+            none.clone(),
+            NotFound,
+        ),
+        // Turning down what was never asked says nothing about the id.
+        (
+            "POST",
+            "/v1/requests/{conversation_id}/decline",
+            none.clone(),
+            OwnOnly,
+        ),
+        ("GET", "/v1/blocks", none.clone(), OwnOnly),
         ("POST", "/v1/blocks", json!({ "username": "bob" }), OwnOnly),
         ("DELETE", "/v1/blocks/{username}", none.clone(), OwnOnly),
         ("POST", "/v1/blobs", json!("ciphertext"), OwnOnly),
@@ -211,7 +226,7 @@ struct Alice {
 
 impl Alice {
     async fn set_up(app: &TestApp) -> Self {
-        for name in ["alice", "bob", "mallory"] {
+        for name in ["alice", "bob", "mallory", "carol", "dave"] {
             register(app, name, PW).await;
         }
         let session = login(app, "alice", PW, "alices laptop").await;
@@ -237,6 +252,28 @@ impl Alice {
             .as_str()
             .unwrap()
             .to_string();
+        accept_requests(app).await;
+        // Carol has not answered yet, and Dave waits for an answer of hers.
+        let members = format!("/v1/conversations/{conversation}/members");
+        let asked = app
+            .client
+            .post(app.url(&members))
+            .bearer_auth(token)
+            .json(&json!({ "members": ["carol"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(asked.status(), 200);
+        let dave = login(app, "dave", PW, "daves laptop").await;
+        let asks = app
+            .client
+            .post(app.url("/v1/conversations"))
+            .bearer_auth(dave["token"].as_str().unwrap())
+            .json(&json!({ "members": ["alice"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(asks.status(), 201);
         let invite = post(
             &format!("/v1/conversations/{conversation}/invites"),
             json!({}),
@@ -312,6 +349,7 @@ impl Alice {
             "/v1/conversations",
             "/v1/devices",
             "/v1/key-packages",
+            "/v1/requests",
         ] {
             let response = app.get(path, token).await;
             assert_eq!(response.status(), 200, "{path}");

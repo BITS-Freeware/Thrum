@@ -16,7 +16,7 @@ use thrum_core::membership::ServerRoster;
 use thrum_core::mls::{DeviceCrypto, Incoming, split_identity};
 use thrum_core::roster::{MAX_REJOINED, RosterAction, departed_members, plan_rejoins, plan_roster};
 
-use crate::api::Client;
+use crate::api::{Client, JoinRequest};
 use crate::lock::DeviceLock;
 use crate::session::Session;
 use crate::store::{AttachmentMeta, Store};
@@ -296,46 +296,92 @@ impl Chat {
     }
 
     /// Create a conversation on the server and its MLS group, inviting every
-    /// current device of every member. The caller becomes its admin.
+    /// current device of every member. The caller becomes its admin. People
+    /// the caller is new to are asked first (decision 0026) and join when a
+    /// member syncs after they accept.
     pub async fn create_conversation(
         &self,
         members: &[String],
         name: &str,
     ) -> Result<String, String> {
-        let (conversation_id, all_members) = self
+        let created = self
             .client
             .create_conversation_with_members(&self.session.token, members, name)
             .await?;
+        let conversation_id = created.id;
         self.crypto
             .create_group(&conversation_id)
             .map_err(|error| error.to_string())?;
         self.persist()?;
-        let admit: HashSet<String> = all_members.iter().cloned().collect();
+        let admit: HashSet<String> = created.members.iter().cloned().collect();
         let report = self
-            .sync_group(&conversation_id, &all_members, &admit)
+            .sync_group(&conversation_id, &created.members, &admit)
             .await?;
         report.log();
+        self.asked(&created.pending).await?;
         Ok(conversation_id)
     }
 
     /// Add members to a conversation: server membership first, then MLS adds
-    /// with commits and welcomes. Admin only, enforced by the server.
+    /// with commits and welcomes. Admin only, enforced by the server. People
+    /// the caller is new to are asked first, as in
+    /// [`Chat::create_conversation`].
     pub async fn add_members(
         &self,
         conversation_id: &str,
         members: &[String],
     ) -> Result<(), String> {
-        let all_members = self
+        let changed = self
             .client
             .add_members(&self.session.token, conversation_id, members)
             .await?;
         let admit: HashSet<String> = members.iter().cloned().collect();
         self.catch_up().await?;
         let report = self
-            .sync_group(conversation_id, &all_members, &admit)
+            .sync_group(conversation_id, &changed.members, &admit)
             .await?;
         report.log();
+        let asked: Vec<String> = changed
+            .pending
+            .into_iter()
+            .filter(|name| members.iter().any(|named| named.eq_ignore_ascii_case(name)))
+            .collect();
+        self.asked(&asked).await
+    }
+
+    /// After asking people to join: approve the devices they have now, as
+    /// naming someone who joins at once does, and say what happens next. A
+    /// device they add before they accept waits for approval if this client
+    /// already knew them.
+    async fn asked(&self, names: &[String]) -> Result<(), String> {
+        for name in names {
+            let devices = self
+                .client
+                .active_devices(&self.session.token, name)
+                .await?;
+            let mut store = self.store.lock().expect("store lock");
+            for device_id in devices {
+                store.trust(&format!("{name}#{device_id}"));
+            }
+        }
+        if !names.is_empty() {
+            crate::errln!(
+                "note: asked {} to join; they can read only what is sent after they accept",
+                names.join(", ")
+            );
+        }
         Ok(())
+    }
+
+    /// Whether this device's group for the conversation holds no device of
+    /// anyone else, so that nobody else could read a message sent now.
+    pub fn is_alone(&self, conversation_id: &str) -> bool {
+        self.group_members(conversation_id).is_ok_and(|leaves| {
+            leaves.iter().all(|identity| {
+                thrum_core::mls::split_identity(identity)
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case(&self.session.username))
+            })
+        })
     }
 
     /// Remove a member: the server removal first, then the MLS removal
@@ -384,6 +430,27 @@ impl Chat {
             .redeem_invite(&self.session.token, invite_token)
             .await?;
         Ok(conversation_id)
+    }
+
+    /// The requests to join a conversation that wait for this account.
+    pub async fn requests(&self) -> Result<Vec<JoinRequest>, String> {
+        self.client.requests(&self.session.token).await
+    }
+
+    /// Accept a request to join a conversation. As with an invite, the MLS
+    /// group follows when a member's device syncs, which the server asks a
+    /// connected one to do at once.
+    pub async fn accept_request(&self, conversation_id: &str) -> Result<(), String> {
+        self.client
+            .accept_request(&self.session.token, conversation_id)
+            .await
+    }
+
+    /// Turn down a request to join a conversation. Nobody is told.
+    pub async fn decline_request(&self, conversation_id: &str) -> Result<(), String> {
+        self.client
+            .decline_request(&self.session.token, conversation_id)
+            .await
     }
 
     /// Block a user.

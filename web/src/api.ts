@@ -18,6 +18,17 @@ export interface ConversationInfo {
   name?: string | null;
   epoch?: number | null;
   rejoin?: string[];
+  /** People asked to join who have not answered; only the admin sees them. */
+  pending?: string[];
+}
+
+/** Someone new asks the user to join a conversation (decision 0026). */
+export interface JoinRequest {
+  conversation_id: string;
+  /** Username of the person who asks. */
+  from: string;
+  /** How many members the conversation has now. */
+  members: number;
 }
 
 export interface Session {
@@ -186,11 +197,9 @@ export class Api {
     return new Uint8Array(await response.arrayBuffer());
   }
 
-  async createConversation(
-    members: string[],
-    name?: string,
-  ): Promise<{ id: string; members: string[] }> {
-    const body = await this.expectJson<{ id: string; members: string[] }>(
+  /** People the caller is new to are asked first and are in `pending`. */
+  async createConversation(members: string[], name?: string): Promise<ConversationInfo> {
+    const body = await this.expectJson<ConversationInfo>(
       await this.call("POST", "/v1/conversations", { json: name ? { members, name } : { members } }),
     );
     return body;
@@ -275,13 +284,31 @@ export class Api {
     );
   }
 
-  async addMembers(conversationId: string, members: string[]): Promise<string[]> {
-    const body = await this.expectJson<{ members: string[] }>(
+  /** People the caller is new to are asked first and are in `pending`. */
+  async addMembers(conversationId: string, members: string[]): Promise<ConversationInfo> {
+    return await this.expectJson<ConversationInfo>(
       await this.call("POST", `/v1/conversations/${encodeURIComponent(conversationId)}/members`, {
         json: { members },
       }),
     );
-    return body.members ?? [];
+  }
+
+  /** The requests to join a conversation that wait for the caller. */
+  async requests(): Promise<JoinRequest[]> {
+    return await this.expectJson<JoinRequest[]>(await this.call("GET", "/v1/requests"));
+  }
+
+  async acceptRequest(conversationId: string): Promise<ConversationInfo> {
+    return await this.expectJson<ConversationInfo>(
+      await this.call("POST", `/v1/requests/${encodeURIComponent(conversationId)}/accept`),
+    );
+  }
+
+  /** Turn a request down. Nobody is told. */
+  async declineRequest(conversationId: string): Promise<void> {
+    await this.expectOk(
+      await this.call("POST", `/v1/requests/${encodeURIComponent(conversationId)}/decline`),
+    );
   }
 
   async removeMember(conversationId: string, username: string): Promise<void> {
@@ -334,6 +361,12 @@ export class Api {
     return await this.expectJson<{ id: string; members: string[] }>(
       await this.call("POST", "/v1/invites/redeem", { json: { token: inviteToken } }),
     );
+  }
+
+  /** The usernames the caller blocks. */
+  async blocks(): Promise<string[]> {
+    const body = await this.expectJson<{ username: string }[]>(await this.call("GET", "/v1/blocks"));
+    return body.map((entry) => entry.username);
   }
 
   async block(username: string): Promise<void> {

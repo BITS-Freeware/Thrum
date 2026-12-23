@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{TestApp, login, register};
+use common::{TestApp, accept_requests, login, register};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use thrum_core::protocol::{ClientFrame, ServerFrame};
@@ -103,6 +103,7 @@ async fn conversation_id(app: &TestApp, alice_token: &str) -> String {
         .await
         .expect("request");
     assert_eq!(response.status(), 201, "create conversation");
+    accept_requests(app).await;
     let body: Value = response.json().await.expect("body");
     body["id"].as_str().expect("id").to_string()
 }

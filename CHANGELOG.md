@@ -28,6 +28,25 @@ state saved by 0.2.x: start every client over with fresh state (see
   self-hosting guide asks for a proxy that offers `X25519MLKEM768` and
   shows how to check.
 
+### Added
+
+- Someone new asks before they share a conversation (decision 0026, #17).
+  Creating a conversation with a person, or adding them, sends them a
+  request if the two do not already share a conversation that one of them
+  runs. They see who asks and how many members there are, and become a member
+  by accepting; until then nothing of the conversation reaches them.
+  Declining tells nobody. The CLI has `requests`, `accept`, and `decline`,
+  and a running `recv` lets in whoever accepts. The web client lists requests
+  above the chats, with buttons to accept, decline, or block, and shows who
+  has not answered. New routes: `GET /v1/requests`,
+  `POST /v1/requests/{conversation_id}/accept`, and `.../decline`.
+  Conversations have a `pending` list, which only the admin sees filled. A new
+  WebSocket frame, `{"type":"changed"}`, tells a client to look at its
+  requests and sync, also when someone redeemed an invite.
+  `THRUM_MAX_WAITING_REQUESTS_PER_ACCOUNT` caps unanswered requests.
+- `GET /v1/blocks` lists the users the caller blocks, `thrum blocks` prints
+  them, and the web client's Devices page has a button to unblock each.
+
 ### Changed
 
 - An MLS payload whose envelope would pass the relay's message limit goes
@@ -81,6 +100,8 @@ state saved by 0.2.x: start every client over with fresh state (see
 - Both clients check a downloaded attachment against the size its sender
   declared as well as its SHA-256, in one place in the core. The per-file
   key is wiped from memory after use and no longer prints in debug output.
+- A notice in the web client stays for its eight seconds. An incoming message
+  used to take it off the screen.
 - The self-hosting guide lists the security headers a proxy must send when
   it serves the web client's files itself.
 - A sync no longer fails when more than 64 devices have asked to be welcomed

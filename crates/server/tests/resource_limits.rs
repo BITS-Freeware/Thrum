@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{TestApp, key_package, last_resort_package, login, register};
+use common::{TestApp, accept_requests, key_package, last_resort_package, login, register};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use thrum_core::protocol::{ClientFrame, ServerFrame};
@@ -48,6 +48,7 @@ async fn conversation(app: &TestApp, token: &str, members: &[&str]) -> String {
         .await
         .unwrap();
     assert_eq!(response.status(), 201);
+    accept_requests(app).await;
     response.json::<Value>().await.unwrap()["id"]
         .as_str()
         .unwrap()
@@ -203,6 +204,8 @@ async fn overlapping_joins_stay_within_the_member_cap() {
             }
         }
         assert_eq!(ok, 1, "round {round}");
+        // Whoever was asked holds the place until they answer.
+        accept_requests(&app).await;
         assert_eq!(members(&app, &conv).await, 3, "round {round}");
     }
 }

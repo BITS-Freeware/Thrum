@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{TestApp, login, register};
+use common::{TestApp, accept_requests, login, register};
 use serde_json::{Value, json};
 
 const PW: &str = "long enough password";
@@ -57,11 +57,7 @@ async fn conversations_create_list_roundtrip() {
     assert_eq!(response.status(), 201, "create conversation");
     let created: Value = response.json().await.expect("body");
     let conversation_id = created["id"].as_str().expect("id").to_string();
-    assert_eq!(
-        created["members"],
-        json!(["alice", "bob"]),
-        "members are canonical and sorted"
-    );
+    accept_requests(&app).await;
 
     // Listing shows the conversation for both members, nobody else.
     let alice_list: Value = list_conversations(&app, alice_token)
@@ -88,7 +84,11 @@ async fn conversations_create_list_roundtrip() {
     let response = create_conversation(&app, alice_token, &["bob", "bob", "alice"]).await;
     assert_eq!(response.status(), 201);
     let second: Value = response.json().await.expect("body");
-    assert_eq!(second["members"], json!(["alice", "bob"]));
+    assert_eq!(
+        second["members"],
+        json!(["alice", "bob"]),
+        "members are canonical and sorted"
+    );
 }
 
 #[tokio::test]

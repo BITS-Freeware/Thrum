@@ -66,6 +66,7 @@ async fn client_files_are_private_and_deletion_removes_them() {
     let dir = tempfile::tempdir().expect("dir");
     let alice = user(&base, dir.path(), "alice");
     let bob = user(&base, dir.path(), "bob");
+    server.introduce().await;
     let out = cli(&base, &alice, &["create", "--members", "bob"]);
     let conversation = out
         .trim()

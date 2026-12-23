@@ -110,6 +110,12 @@ On the path between client and server.
   hour. Wrong passwords on account deletion count toward the same limits,
   and login bodies are capped at 16 KiB, so failed logins cannot grow
   server memory. *(mitigation: tested in the rate-limit suite.)*
+- Cannot put a stranger into a conversation, or send them messages or a
+  text of their choosing: someone new is asked first, and sees only the
+  asker's username and the number of members until they accept. Requests
+  are capped per account, and a block ends them. The server enforces this,
+  so it does not bind a malicious operator. *(mitigation: decision 0026;
+  tested in the server's request suite and in both clients.)*
 - Whether a username exists is public to anyone: registration answers
   `username_taken`, and any signed-in user can list a name's devices.
   People add each other by name, so this is by design. The dummy hash on
@@ -189,7 +195,8 @@ A legitimate member who misbehaves.
 ## Out of scope in 0.2.2
 
 - Anonymity from the server operator, or hiding who talks to whom.
-- Spam resistance beyond rate limiting of registration and login.
+- Spam resistance beyond rate limiting of registration and login, and
+  requests from people who are new to a user.
 - Post-quantum signatures. Credentials are Ed25519 (decision 0023, choice
   7): someone who can break it could forge as a member from then on, but
   cannot read traffic recorded earlier.

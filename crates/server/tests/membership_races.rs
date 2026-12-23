@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{TestApp, login, register};
+use common::{TestApp, accept_requests, login, register};
 use serde_json::{Value, json};
 use thrum_server::db::Backend;
 
@@ -28,6 +28,7 @@ async fn conversation(app: &TestApp, token: &str, members: &[&str]) -> String {
         .await
         .unwrap();
     assert_eq!(response.status(), 201);
+    accept_requests(app).await;
     response.json::<Value>().await.unwrap()["id"]
         .as_str()
         .unwrap()
@@ -211,6 +212,8 @@ async fn an_add_and_a_redemption_at_once_respect_blocks() {
     user(&app, "bob").await;
     let carol = user(&app, "carol").await;
     block(&app, &carol, "bob").await;
+    // Bob knows the admin, so an add makes him a member at once.
+    conversation(&app, &admin, &["bob"]).await;
     for _ in 0..20 {
         let conv = conversation(&app, &admin, &[]).await;
         let link = invite(&app, &admin, &conv).await;
@@ -231,6 +234,41 @@ async fn an_add_and_a_redemption_at_once_respect_blocks() {
             !(joined.contains(&"bob".to_string()) && joined.contains(&"carol".to_string())),
             "both joined: {a} {c}"
         );
+    }
+}
+
+/// The same for someone new accepting a request.
+#[tokio::test]
+async fn an_acceptance_and_a_redemption_at_once_respect_blocks() {
+    let app = TestApp::spawn().await;
+    let admin = user(&app, "alice").await;
+    let bob = user(&app, "bob").await;
+    let carol = user(&app, "carol").await;
+    block(&app, &carol, "bob").await;
+    for _ in 0..20 {
+        let created = app
+            .client
+            .post(app.url("/v1/conversations"))
+            .bearer_auth(&admin)
+            .json(&json!({ "members": ["bob"] }))
+            .send()
+            .await
+            .unwrap();
+        let created: Value = created.json().await.unwrap();
+        let conv = created["id"].as_str().unwrap().to_string();
+        let link = invite(&app, &admin, &conv).await;
+        let path = format!("/v1/requests/{conv}/accept");
+        let accept = async {
+            let answer = app.post_bytes(&path, Some(&bob), b"").await;
+            answer.status().as_u16()
+        };
+        let (b, c) = tokio::join!(accept, redeem(&app, &carol, &link));
+        let mut answers = [b, c];
+        answers.sort();
+        assert_eq!(answers, [200, 403]);
+        assert_eq!(members(&app, &conv).await.len(), 2);
+        // Bob no longer knows the admin, so the next round asks again.
+        assert!([204, 404].contains(&remove(&app, &admin, &conv, "bob").await));
     }
 }
 

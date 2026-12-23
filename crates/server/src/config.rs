@@ -51,6 +51,9 @@ pub struct Config {
     pub key_package_max_per_device: u32,
     /// Members in one conversation, including the creator. Zero means no cap.
     pub max_group_members: u32,
+    /// Requests to join a conversation that one account may have waiting
+    /// for an answer. Zero means no cap.
+    pub max_waiting_requests_per_account: u32,
     /// Signed-in (not revoked) devices per account. Zero means no cap.
     pub max_devices_per_account: u32,
     /// Messages one device may send per minute.
@@ -107,6 +110,7 @@ impl Default for Config {
             key_package_fetch_per_device_per_minute: 60,
             key_package_max_per_device: 100,
             max_group_members: 50,
+            max_waiting_requests_per_account: 100,
             max_devices_per_account: 20,
             messages_per_device_per_minute: 120,
             queued_bytes_per_account: 100 * 1024 * 1024,
@@ -202,6 +206,10 @@ impl Config {
                 cfg.key_package_max_per_device
             );
             num!("THRUM_MAX_GROUP_MEMBERS", cfg.max_group_members);
+            num!(
+                "THRUM_MAX_WAITING_REQUESTS_PER_ACCOUNT",
+                cfg.max_waiting_requests_per_account
+            );
             num!("THRUM_MAX_DEVICES_PER_ACCOUNT", cfg.max_devices_per_account);
             num!(
                 "THRUM_MESSAGES_PER_DEVICE_PER_MINUTE",
@@ -322,6 +330,10 @@ impl std::fmt::Debug for Config {
                 &self.key_package_max_per_device,
             )
             .field("max_group_members", &self.max_group_members)
+            .field(
+                "max_waiting_requests_per_account",
+                &self.max_waiting_requests_per_account,
+            )
             .field("max_devices_per_account", &self.max_devices_per_account)
             .field(
                 "messages_per_device_per_minute",

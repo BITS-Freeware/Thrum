@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{TestApp, key_package, login, register};
+use common::{TestApp, accept_requests, key_package, login, register};
 use serde_json::{Value, json};
 
 const PW: &str = "long enough password";
@@ -43,6 +43,7 @@ async fn add_members_roundtrip() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200, "add bob");
+    accept_requests(&app).await;
 
     let response = app.get("/v1/conversations", Some(alice_token)).await;
     let list: Vec<Value> = response
@@ -88,6 +89,8 @@ async fn only_the_admin_can_add_members() {
         .as_str()
         .unwrap()
         .into();
+
+    accept_requests(&app).await;
 
     // Carol is neither admin nor member: adding herself must fail, and the
     // answer is the one for a conversation that does not exist, so she

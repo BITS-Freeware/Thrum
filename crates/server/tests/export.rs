@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use common::{TestApp, key_package, last_resort_package, login, register};
+use common::{TestApp, accept_requests, key_package, last_resort_package, login, register};
 use serde_json::{Value, json};
 use thrum_server::db::Backend;
 
@@ -33,6 +33,13 @@ async fn post(app: &TestApp, token: &str, path: &str, body: Value) -> Value {
     let text = response.text().await.expect("body");
     assert!(status.is_success(), "{path}: {status} {text}");
     serde_json::from_str(&text).unwrap_or(Value::Null)
+}
+
+/// Create a conversation, which the people asked accept.
+async fn converse(app: &TestApp, token: &str, body: Value) -> String {
+    let created = post(app, token, "/v1/conversations", body).await;
+    accept_requests(app).await;
+    created["id"].as_str().unwrap().to_string()
 }
 
 async fn export(app: &TestApp, token: &str) -> Value {
@@ -131,6 +138,15 @@ fn columns() -> BTreeMap<&'static str, Vec<(&'static str, Column)>> {
                 ("conversation_id", At("removals.conversation_id")),
                 ("user_id", Omitted(LINK)),
                 ("removed_at", At("removals.removed_at")),
+            ],
+        ),
+        (
+            "conversation_requests",
+            vec![
+                ("conversation_id", At("requests.conversation_id")),
+                ("user_id", At("requests.to")),
+                ("requested_by", At("requests.from")),
+                ("requested_at", At("requests.requested_at")),
             ],
         ),
         (
@@ -303,14 +319,12 @@ async fn an_export_holds_everything_the_server_stores() {
     assert_eq!(stored.status(), 201);
 
     // Her own group, with an invite she revoked and one still open.
-    let own = post(
+    let own = converse(
         &app,
         tok(&alice),
-        "/v1/conversations",
         json!({ "members": ["bob"], "name": "book club" }),
     )
     .await;
-    let own = own["id"].as_str().unwrap().to_string();
     let invites = format!("/v1/conversations/{own}/invites");
     post(
         &app,
@@ -330,14 +344,7 @@ async fn an_export_holds_everything_the_server_stores() {
 
     // Bob's groups: one she is in and asked to rejoin, one she was removed
     // from.
-    let shared = post(
-        &app,
-        tok(&bob),
-        "/v1/conversations",
-        json!({ "members": ["alice"] }),
-    )
-    .await;
-    let shared = shared["id"].as_str().unwrap().to_string();
+    let shared = converse(&app, tok(&bob), json!({ "members": ["alice"] })).await;
     let rejoin = app
         .post_bytes(
             &format!("/v1/conversations/{shared}/rejoin"),
@@ -346,14 +353,7 @@ async fn an_export_holds_everything_the_server_stores() {
         )
         .await;
     assert_eq!(rejoin.status(), 204);
-    let left = post(
-        &app,
-        tok(&bob),
-        "/v1/conversations",
-        json!({ "members": ["alice"] }),
-    )
-    .await;
-    let left = left["id"].as_str().unwrap().to_string();
+    let left = converse(&app, tok(&bob), json!({ "members": ["alice"] })).await;
     let removed = app
         .delete(
             &format!("/v1/conversations/{left}/members/alice"),
@@ -361,6 +361,14 @@ async fn an_export_holds_everything_the_server_stores() {
         )
         .await;
     assert_eq!(removed.status(), 204);
+
+    // Someone new asks her to join, and she asks someone new.
+    let carol = user(&app, "carol").await;
+    user(&app, "dave").await;
+    for (asker, asked) in [(&carol, "alice"), (&alice, "dave")] {
+        let body = json!({ "members": [asked] });
+        post(&app, tok(asker), "/v1/conversations", body).await;
+    }
 
     let sent = app
         .post_bytes(

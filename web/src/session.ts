@@ -40,6 +40,7 @@ import {
   saveMessage,
   saveMeta,
   type StoredAttachment,
+  type StoredConversation,
   type StoredMessage,
 } from "./db";
 
@@ -62,7 +63,9 @@ type ServerFrame =
       sender_username: string;
       payload_base64: string;
       created_at: number;
-    };
+    }
+  /** Something changed that no message says (decision 0026). */
+  | { type: "changed" };
 
 /** MLS bytes to send in an envelope of their own. */
 type MlsPart = { kind: "mls" | "welcome"; bytes: Uint8Array };
@@ -264,19 +267,64 @@ export class CryptoSession {
 
   /** Create a conversation and its MLS group; the creator is admin. */
   async createConversation(members: string[], name?: string): Promise<string> {
-    if (!this.device) throw new Error("not logged in");
-    const created = await this.api.createConversation(members, name);
-    this.device.create_group(created.id);
-    await this.persist();
-    await saveConversation({ id: created.id, members: created.members, name: name ?? null });
-    await this.syncGroup(created.id, created.members, new Set(created.members));
-    return created.id;
+    return await this.exclusive(async () => {
+      if (!this.device) throw new Error("not logged in");
+      const created = await this.api.createConversation(members, name);
+      this.device.create_group(created.id);
+      await this.persist();
+      await storeConversation(created);
+      await this.syncGroup(created.id, created.members, new Set(created.members));
+      await this.approveDevicesOf(created.pending ?? []);
+      return created.id;
+    });
+  }
+
+  /**
+   * After asking people to join: approve the devices they have now, as
+   * naming someone who joins at once does. A device they add before they
+   * accept waits for approval if this browser already knew them.
+   */
+  private async approveDevicesOf(names: string[]): Promise<void> {
+    if (names.length === 0) return;
+    const trusted = await loadTrusted();
+    for (const name of names) {
+      for (const device of await this.api.activeDevices(name)) trusted.add(`${name}#${device}`);
+    }
+    await saveTrusted(trusted);
+  }
+
+  /** Accept a request to join a conversation. The group follows when a
+   * member's device lets this one in. */
+  async acceptRequest(conversationId: string): Promise<void> {
+    await storeConversation(await this.api.acceptRequest(conversationId));
+  }
+
+  /**
+   * Who still has to come in before anyone else can read what is sent
+   * here: null once another person's device is in the group, or when this
+   * device has no group yet.
+   */
+  waitingFor(conversation: StoredConversation): string[] | null {
+    const me = this.session?.username.toLowerCase();
+    if (!this.device?.has_group(conversation.id)) return null;
+    const alone = (this.device.group_members(conversation.id) as unknown as string[]).every(
+      (identity) => identity.slice(0, identity.indexOf("#")).toLowerCase() === me,
+    );
+    if (!alone) return null;
+    return [...conversation.members, ...(conversation.pending ?? [])].filter(
+      (name) => name.toLowerCase() !== me,
+    );
+  }
+
+  /** Whether this device is in the conversation's group. */
+  hasGroup(conversationId: string): boolean {
+    return this.device?.has_group(conversationId) ?? false;
   }
 
   /** Join a conversation through an invite token. */
   async joinConversation(inviteToken: string): Promise<string> {
     const joined = await this.api.redeemInvite(inviteToken);
-    await saveConversation({ id: joined.id, members: joined.members, name: null });
+    await storeConversation(joined);
     return joined.id;
   }
 
@@ -718,6 +766,10 @@ export class CryptoSession {
    * 0021).
    */
   async sync(): Promise<void> {
+    await this.exclusive(() => this.syncAll());
+  }
+
+  private async syncAll(): Promise<void> {
     if (!this.device) throw new Error("not logged in");
     const since = Date.now();
     const epochs = new Map(
@@ -737,11 +789,7 @@ export class CryptoSession {
     await this.topUpKeyPackages();
     const conversations: ConversationInfo[] = await this.api.listConversations();
     for (const conversation of conversations) {
-      await saveConversation({
-        id: conversation.id,
-        members: conversation.members,
-        name: conversation.name ?? null,
-      });
+      await storeConversation(conversation);
       if (!this.device.has_group(conversation.id)) continue;
       const known = epochs.get(conversation.id) ?? null;
       if (known !== null && this.device.group_epoch(conversation.id) < known) {
@@ -757,19 +805,12 @@ export class CryptoSession {
     }
   }
 
-  /** Ensure the local MLS group exists for a conversation we just joined. */
-  async ensureGroup(conversationId: string, members: string[]): Promise<void> {
-    if (!this.device) throw new Error("not logged in");
-    if (this.device.has_group(conversationId)) return;
-    // A welcome will arrive over the WebSocket; but if this device created
-    // the conversation on another client, it can also build the group by
-    // asking an existing member to re-send. Here we simply wait for that
-    // welcome; `create_group` is for the creator only.
-    void members;
-  }
-
   /** Encrypt and send any application message; returns the relay message id. */
   private async sendApp(conversationId: string, app: unknown): Promise<string> {
+    return await this.exclusive(() => this.sendAppNow(conversationId, app));
+  }
+
+  private async sendAppNow(conversationId: string, app: unknown): Promise<string> {
     if (!this.device) throw new Error("not logged in");
     if (!this.device.has_group(conversationId)) {
       throw new Error("this device has not joined this conversation's group yet");
@@ -911,17 +952,21 @@ export class CryptoSession {
     return { meta, bytes: plaintext };
   }
 
-  /** Add members (admin); returns the new member list. */
-  async addMembers(conversationId: string, members: string[]): Promise<string[]> {
-    const all = await this.api.addMembers(conversationId, members);
-    await this.caughtUp?.();
-    await this.applyTakenCommits(conversationId);
-    const rejoin = await this.refreshConversation(conversationId);
-    await this.syncGroup(conversationId, all, new Set(members), rejoin);
-    return all;
+  /** Add members (admin). People the user is new to are asked first. */
+  async addMembers(conversationId: string, members: string[]): Promise<void> {
+    await this.exclusive(async () => {
+      const changed = await this.api.addMembers(conversationId, members);
+      await this.caughtUp?.();
+      await this.applyTakenCommits(conversationId);
+      const rejoin = await this.refreshConversation(conversationId);
+      await this.syncGroup(conversationId, changed.members, new Set(members), rejoin);
+      const named = new Set(members.map((name) => name.toLowerCase()));
+      await this.approveDevicesOf(
+        (changed.pending ?? []).filter((name) => named.has(name.toLowerCase())),
+      );
+    });
   }
 
-  /** Remove a member (admin). */
   /**
    * Remove a member (admin): the server removal first, then one removal
    * commit per device. Other devices accept a removal only once the server
@@ -929,6 +974,16 @@ export class CryptoSession {
    * member removes the leaves the server no longer lists.
    */
   async removeMember(conversationId: string, username: string): Promise<void> {
+    await this.exclusive(() => this.removeMemberNow(conversationId, username));
+  }
+
+  /** Take back a request to join that has no answer yet (admin). */
+  async withdrawRequest(conversationId: string, username: string): Promise<void> {
+    await this.api.removeMember(conversationId, username);
+    await this.refreshConversation(conversationId);
+  }
+
+  private async removeMemberNow(conversationId: string, username: string): Promise<void> {
     if (!this.device) throw new Error("not logged in");
     await this.api.removeMember(conversationId, username);
     await this.caughtUp?.();
@@ -962,27 +1017,12 @@ export class CryptoSession {
     await this.api.revokeInvite(conversationId, inviteToken);
   }
 
-  /** Block a user; blocks apply to new shared conversations. */
-  async block(username: string): Promise<void> {
-    await this.api.block(username);
-  }
-
-  async unblock(username: string): Promise<void> {
-    await this.api.unblock(username);
-  }
-
   /** Store the server's view of one conversation; returns its open
    * rejoin requests. */
   private async refreshConversation(conversationId: string): Promise<string[]> {
     const conversations = await this.api.listConversations();
     const conversation = conversations.find((entry) => entry.id === conversationId);
-    if (conversation) {
-      await saveConversation({
-        id: conversation.id,
-        members: conversation.members,
-        name: conversation.name ?? null,
-      });
-    }
+    if (conversation) await storeConversation(conversation);
     return conversation?.rejoin ?? [];
   }
 
@@ -992,6 +1032,30 @@ export class CryptoSession {
    * application message was applied. The UI re-renders on this.
    */
   onActivity: (() => void) | null = null;
+
+  /**
+   * Observer notified when the server says that something changed which no
+   * message carries: a request came in, or someone who joined waits to be
+   * let in. The UI looks at both. Not awaited: a sync waits for the frames
+   * before it, and this runs while one is handled.
+   */
+  onServerChange: (() => void) | null = null;
+
+  /** The last job of [`exclusive`], settled or not. */
+  private busy: Promise<unknown> = Promise.resolve();
+
+  /**
+   * Run one job that changes a group or sends into one, after those before
+   * it. A sync can start by itself, so without this it could stage a commit
+   * while the user's message is being encrypted or another one is being
+   * planned. Incoming frames do not wait: a job may wait for them. A job
+   * must not start another through this.
+   */
+  private exclusive<T>(job: () => Promise<T>): Promise<T> {
+    const run = this.busy.then(job, job);
+    this.busy = run.catch(() => {});
+    return run;
+  }
 
   /** Fire the activity observer without ever breaking message delivery. */
   private notify(): void {
@@ -1012,13 +1076,7 @@ export class CryptoSession {
     if (conversations.some((entry) => entry.id === conversationId)) return;
     const list = await this.api.listConversations();
     const found = list.find((entry) => entry.id === conversationId);
-    if (found) {
-      await saveConversation({
-        id: found.id,
-        members: found.members,
-        name: found.name ?? null,
-      });
-    }
+    if (found) await storeConversation(found);
   }
 
   /**
@@ -1049,6 +1107,7 @@ export class CryptoSession {
       this.early.delete(frame.message_id);
       return frame.message_id;
     }
+    if (frame.type === "changed") this.onServerChange?.();
     return null;
   }
 
@@ -1335,18 +1394,6 @@ export class CryptoSession {
     }
   }
 
-  /** A short display label for a conversation: its name or member list. */
-  async conversationLabel(conversationId: string): Promise<string> {
-    const conversations = await loadConversations();
-    const conversation = conversations.find((entry) => entry.id === conversationId);
-    if (!conversation) return conversationId;
-    if (conversation.name) return conversation.name;
-    const others = conversation.members.filter(
-      (member) => member !== this.session?.username,
-    );
-    return others.length > 0 ? others.join(", ") : conversation.members.join(", ");
-  }
-
   /** Base64 of an attachment's bytes for data-URL downloads. */
   static toBase64(bytes: Uint8Array): string {
     return toBase64(bytes);
@@ -1383,6 +1430,16 @@ export class CryptoSession {
       }
     }
   }
+}
+
+/** Keep the server's view of a conversation for the screens. */
+async function storeConversation(info: ConversationInfo): Promise<void> {
+  await saveConversation({
+    id: info.id,
+    members: info.members,
+    name: info.name ?? null,
+    pending: info.pending ?? [],
+  });
 }
 
 async function loadTrusted(): Promise<Set<string>> {

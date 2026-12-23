@@ -64,6 +64,7 @@ async fn a_commit_that_lost_its_epoch_is_dropped() {
     let (alice, _, _) = user(&client, dir.path(), "alice").await;
     let (bob, bob_session, bob_path) = user(&client, dir.path(), "bob").await;
     let (carol, carol_session, _) = user(&client, dir.path(), "carol").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into(), "carol".into()], "")
         .await
@@ -119,6 +120,7 @@ async fn a_commit_whose_reply_was_lost_is_merged_when_it_comes_back() {
     let (alice, alice_session, alice_path) = user(&client, dir.path(), "alice").await;
     let (bob, _, _) = user(&client, dir.path(), "bob").await;
     let (dave, dave_session, _) = user(&client, dir.path(), "dave").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await
@@ -184,6 +186,7 @@ async fn a_member_removed_and_added_again_joins_the_current_group() {
     let (alice, _, _) = user(&client, dir.path(), "alice").await;
     let (bob, _, _) = user(&client, dir.path(), "bob").await;
     let (carol, _, _) = user(&client, dir.path(), "carol").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into(), "carol".into()], "")
         .await
@@ -251,6 +254,7 @@ async fn a_message_that_arrives_before_its_commit_is_kept_for_later() {
     let (alice, _, _) = user(&client, dir.path(), "alice").await;
     let (bob, bob_session, _) = user(&client, dir.path(), "bob").await;
     let (_carol, _, _) = user(&client, dir.path(), "carol").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await
@@ -327,6 +331,7 @@ async fn a_message_that_overtakes_the_welcome_is_kept_for_later() {
     let dir = tempfile::tempdir().expect("dir");
     let (alice, _, _) = user(&client, dir.path(), "alice").await;
     let (bob, _, _) = user(&client, dir.path(), "bob").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await

@@ -31,6 +31,8 @@ content.
 2. To start a conversation with someone, a client fetches one key package for
    each target device from the server's key package directory. That fetch
    requires the caller's session.
+   Someone new to the caller is asked first: they join, and their devices
+   are added, once they accept (decision 0026).
 3. The initiating client builds the MLS group (a two-member group for a one-
    to-one chat) and sends the MLS commit and its welcome through the server
    in one request; the server stores both or neither, so whatever a new
@@ -66,8 +68,8 @@ content.
 Can see:
 
 - Account usernames, device identities and session activity.
-- Conversation membership and membership changes (who is in which group, and
-  when members are added or removed).
+- Conversation membership and membership changes (who is in which group,
+  when members are added or removed, and who has been asked to join).
 - Ciphertext payloads, their sizes, timing and ordering.
 - IP addresses and connection times.
 - Encrypted blob storage for attachments (ciphertext only).

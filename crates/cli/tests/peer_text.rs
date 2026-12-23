@@ -65,6 +65,7 @@ async fn peer_text_reaches_the_terminal_escaped() {
     let dir = tempfile::tempdir().expect("dir");
     let (alice, _, alice_path) = user(&client, dir.path(), "alice").await;
     let (bob, _, _) = user(&client, dir.path(), "bob").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await
@@ -135,6 +136,7 @@ async fn an_attachment_with_a_path_for_an_id_is_ignored() {
     let dir = tempfile::tempdir().expect("dir");
     let (alice, _, alice_path) = user(&client, dir.path(), "alice").await;
     let (bob, _, _) = user(&client, dir.path(), "bob").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into()], "")
         .await

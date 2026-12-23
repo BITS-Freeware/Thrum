@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{TestApp, login, register};
+use common::{TestApp, accept_requests, login, register};
 use serde_json::{Value, json};
 
 async fn two_users(app: &TestApp) -> (String, String) {
@@ -95,6 +95,7 @@ async fn delete_account_removes_everything() {
         .send()
         .await
         .expect("add members");
+    accept_requests(&app).await;
 
     // Delete alice's account.
     let resp = app
@@ -145,6 +146,7 @@ async fn delete_account_transfers_ownership() {
         .send()
         .await
         .expect("add members");
+    accept_requests(&app).await;
 
     // Delete alice's account — should transfer ownership to bob.
     let resp = app
@@ -228,6 +230,7 @@ async fn delete_account_hands_ownership_to_the_first_joiner_within_a_second() {
             "add {member}: {}",
             added.status()
         );
+        accept_requests(&app).await;
     }
 
     let resp = app

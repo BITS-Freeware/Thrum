@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{TestApp, login, register};
+use common::{TestApp, accept_requests, login, register};
 use serde_json::{Value, json};
 use thrum_server::messages::{cleanup_expired, mark_delivered, undelivered_page};
 
@@ -33,6 +33,7 @@ async fn conversation(app: &TestApp, session: &Value, members: &[&str]) -> Strin
         .json()
         .await
         .unwrap();
+    accept_requests(app).await;
     created["id"].as_str().expect("conversation id").to_string()
 }
 

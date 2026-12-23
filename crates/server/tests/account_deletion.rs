@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{TestApp, login, register};
+use common::{TestApp, accept_requests, login, register};
 use serde_json::json;
 
 fn busy_config() -> thrum_server::config::Config {
@@ -52,6 +52,7 @@ async fn deletion_while_another_device_sends_is_all_or_nothing() {
             .json()
             .await
             .unwrap();
+        accept_requests(&app).await;
         let conv = conv["id"].as_str().unwrap().to_string();
         let user_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
             .bind(&name)

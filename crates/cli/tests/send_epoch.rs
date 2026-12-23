@@ -41,6 +41,7 @@ async fn a_member_added_back_does_not_send_into_the_group_it_was_removed_from() 
     let alice = user(&client, dir.path(), "alice").await;
     let bob = user(&client, dir.path(), "bob").await;
     let carol = user(&client, dir.path(), "carol").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into(), "carol".into()], "")
         .await
@@ -132,6 +133,7 @@ async fn a_message_overtaken_by_a_commit_is_encrypted_again() {
     let alice = user(&client, dir.path(), "alice").await;
     let bob = user(&client, dir.path(), "bob").await;
     let _carol = user(&client, dir.path(), "carol").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into(), "carol".into()], "")
         .await

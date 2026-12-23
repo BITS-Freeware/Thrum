@@ -3,7 +3,7 @@
 /// details, devices. All rendering is plain DOM, all state lives in
 /// IndexedDB plus the CryptoSession.
 
-import { Api, ApiError } from "./api";
+import { Api, ApiError, type JoinRequest } from "./api";
 import { LiveConnection } from "./live";
 import { CryptoSession } from "./session";
 import { clean, cleanFileName, cleanMessage } from "./text";
@@ -12,6 +12,7 @@ import {
   loadConversations,
   loadMessages,
   saveMessage,
+  type StoredConversation,
   type StoredMessage,
   wipeEverything,
 } from "./db";
@@ -107,6 +108,10 @@ function errorText(error: unknown): string {
     if (error.code === "too_large") return "That file is over this server's size limit.";
     if (error.code === "quota_exceeded") return "Daily upload quota reached on this server.";
     if (error.code === "forbidden") return "Only the group's admin can do that.";
+    if (error.code === "blocked") return "You have blocked them, or they have blocked you.";
+    if (error.code === "too_many_requests_waiting") {
+      return "Too many people you asked have not answered yet. Wait for them, or take a request back on the group's page.";
+    }
     if (error.status === 0) return `Cannot reach the server (${error.code}).`;
     return error.message;
   }
@@ -271,6 +276,12 @@ async function renderChats(): Promise<void> {
     banner.append(link);
     screen.append(banner);
   }
+  try {
+    const requests = (await session?.api.requests()) ?? [];
+    if (requests.length > 0) screen.append(requestList(requests));
+  } catch (error) {
+    showNotice(errorText(error));
+  }
   const conversations = await loadConversations();
   const list = document.createElement("ul");
   list.className = "chat-list";
@@ -278,15 +289,7 @@ async function renderChats(): Promise<void> {
     const item = document.createElement("li");
     const link = document.createElement("a");
     link.href = `#/chat/${conversation.id}`;
-    const label = clean(
-      session
-        ? conversation.name ||
-            conversation.members
-              .filter((member) => member !== session?.current?.username)
-              .join(", ") ||
-            conversation.members.join(", ")
-        : conversation.id,
-    );
+    const label = titleOf(conversation);
     link.textContent = label;
     item.append(link);
     const details = document.createElement("a");
@@ -303,6 +306,65 @@ async function renderChats(): Promise<void> {
     list.append(empty);
   }
   screen.append(list);
+}
+
+/** The people who ask the user to join a conversation (decision 0026). */
+function requestList(requests: JoinRequest[]): HTMLElement {
+  const section = document.createElement("section");
+  section.className = "panel";
+  const heading = document.createElement("h2");
+  heading.textContent = "Requests";
+  const list = document.createElement("ul");
+  list.className = "members";
+  for (const request of requests) {
+    const from = clean(request.from);
+    const item = document.createElement("li");
+    const text = document.createElement("span");
+    const size = request.members === 1 ? "1 member" : `${request.members} members`;
+    text.textContent = `${from} asks you to join a conversation (${size})`;
+    item.append(
+      text,
+      actionButton("Accept", `accept the request from ${from}`, () =>
+        session!.acceptRequest(request.conversation_id),
+      ),
+      actionButton("Decline", `decline the request from ${from}`, () =>
+        session!.api.declineRequest(request.conversation_id),
+      ),
+      actionButton("Block", `block ${from}`, () => session!.api.block(request.from)),
+    );
+    list.append(item);
+  }
+  const hint = document.createElement("p");
+  hint.className = "hint";
+  hint.textContent =
+    "You can read what is sent after you accept. Nobody is told if you decline or block; you can unblock people under Devices.";
+  section.append(heading, list, hint);
+  return section;
+}
+
+/** A button that runs one action, and then draws the screen again. */
+function actionButton(
+  label: string,
+  description: string,
+  action: () => Promise<unknown>,
+): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.setAttribute("aria-label", description);
+  button.addEventListener("click", () => {
+    void (async () => {
+      button.disabled = true;
+      try {
+        await action();
+        await render();
+      } catch (caught) {
+        showNotice(errorText(caught));
+        button.disabled = false;
+      }
+    })();
+  });
+  return button;
 }
 
 // --- new chat ---
@@ -407,6 +469,20 @@ async function renderConversation(conversationId: string): Promise<void> {
     list.append(messageItem(conversationId, message));
   }
   screen.append(list);
+  const conversation = (await loadConversations()).find((entry) => entry.id === conversationId);
+  const waiting = conversation && session ? session.waitingFor(conversation) : null;
+  const state = document.createElement("p");
+  state.className = "banner";
+  if (conversation && !session?.hasGroup(conversationId)) {
+    state.textContent = "Waiting for another member's device to let this one in.";
+    screen.append(state);
+  } else if (waiting) {
+    state.textContent =
+      waiting.length > 0
+        ? `Waiting for ${clean(waiting.join(", "))} to join. They can read only what is sent after that.`
+        : "Nobody else is in this conversation.";
+    screen.append(state);
+  }
   const composer = document.createElement("form");
   composer.className = "composer";
   const input = document.createElement("input");
@@ -423,9 +499,13 @@ async function renderConversation(conversationId: string): Promise<void> {
   const send = document.createElement("button");
   send.type = "submit";
   send.textContent = "Send";
+  // What is sent now would reach nobody, not even later.
+  const tooEarly = waiting !== null && waiting.length > 0;
+  send.disabled = tooEarly;
   const attach = document.createElement("button");
   attach.type = "button";
   attach.textContent = "Attach";
+  attach.disabled = tooEarly;
   const fileInput = document.createElement("input");
   fileInput.type = "file";
   fileInput.hidden = true;
@@ -449,7 +529,7 @@ async function renderConversation(conversationId: string): Promise<void> {
   composer.addEventListener("submit", (event) => {
     event.preventDefault();
     const text = input.value.trim();
-    if (!text) return;
+    if (!text || tooEarly) return;
     void (async () => {
       send.disabled = true;
       try {
@@ -586,12 +666,15 @@ function messageItem(conversationId: string, message: StoredMessage): HTMLLIElem
 async function labelFor(conversationId: string): Promise<string> {
   const conversations = await loadConversations();
   const conversation = conversations.find((entry) => entry.id === conversationId);
-  if (!conversation) return conversationId;
-  return clean(
-    conversation.name ||
-      conversation.members.filter((m) => m !== session?.current?.username).join(", ") ||
-      conversationId,
+  return conversation ? titleOf(conversation) : conversationId;
+}
+
+/** A conversation's name, or else the people in it and those asked. */
+function titleOf(conversation: StoredConversation): string {
+  const others = [...conversation.members, ...(conversation.pending ?? [])].filter(
+    (name) => name !== session?.current?.username,
   );
+  return clean(conversation.name || others.join(", ") || conversation.members.join(", "));
 }
 
 // --- group details ---
@@ -616,6 +699,18 @@ async function renderGroup(conversationId: string): Promise<void> {
   for (const member of conversation.members) {
     const item = document.createElement("li");
     item.textContent = clean(member);
+    memberList.append(item);
+  }
+  for (const name of conversation.pending ?? []) {
+    const item = document.createElement("li");
+    const text = document.createElement("span");
+    text.textContent = `${clean(name)} (asked to join)`;
+    item.append(
+      text,
+      actionButton("Take back", `take back the request to ${clean(name)}`, () =>
+        session!.withdrawRequest(conversationId, name),
+      ),
+    );
     memberList.append(item);
   }
   main.append(heading, memberList);
@@ -758,6 +853,28 @@ async function renderDevices(): Promise<void> {
     }
     main.append(heading, waiting);
   }
+  try {
+    const blocked = await session!.api.blocks();
+    if (blocked.length > 0) {
+      const heading = document.createElement("h2");
+      heading.textContent = "People you block";
+      const people = document.createElement("ul");
+      people.className = "members";
+      for (const name of blocked) {
+        const item = document.createElement("li");
+        const text = document.createElement("span");
+        text.textContent = clean(name);
+        item.append(
+          text,
+          actionButton("Unblock", `unblock ${clean(name)}`, () => session!.api.unblock(name)),
+        );
+        people.append(item);
+      }
+      main.append(heading, people);
+    }
+  } catch (caught) {
+    showNotice(errorText(caught));
+  }
   screen.append(main);
 }
 
@@ -790,12 +907,18 @@ function ensureSourceLink(): void {
   })();
 }
 
+/**
+ * Show a message at the bottom for a while, in place of the one before. It
+ * is not part of the screen, which an incoming message can draw again at
+ * any moment.
+ */
 function showNotice(text: string): void {
+  document.querySelector(".notice")?.remove();
   const notice = document.createElement("p");
   notice.className = "notice";
   notice.setAttribute("role", "status");
   notice.textContent = clean(text);
-  screen.append(notice);
+  document.getElementById("app")?.append(notice);
   setTimeout(() => notice.remove(), 8000);
 }
 
@@ -810,10 +933,31 @@ function scheduleLiveRefresh(): void {
   }, 120);
 }
 
+/**
+ * The server says something changed that no message carries. Drawing the
+ * chat list looks at the requests and syncs; anywhere else, sync first, so
+ * that someone who just accepted is let in whatever screen is open.
+ */
+function followServerChange(): void {
+  if (window.location.hash === "#/chats") {
+    scheduleLiveRefresh();
+    return;
+  }
+  void (async () => {
+    try {
+      await session?.sync();
+    } catch (error) {
+      console.warn("could not sync after a change on the server", error);
+    }
+    scheduleLiveRefresh();
+  })();
+}
+
 function startLive(): void {
   live?.stop();
   if (!session) return;
   session.onActivity = scheduleLiveRefresh;
+  session.onServerChange = followServerChange;
   live = new LiveConnection(session, (isConnected) => {
     connected = isConnected;
     const status = document.querySelector(".status");

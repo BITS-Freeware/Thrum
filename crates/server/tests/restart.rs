@@ -106,6 +106,8 @@ async fn a_crash_loses_no_message_and_repeats_only_what_was_not_acknowledged() {
         .as_str()
         .unwrap()
         .to_string();
+    let accept = format!("/v1/requests/{conversation}/accept");
+    post(&base, &accept, Some(&bob), json!({})).await;
     let send_text = async |base: &str, text: &str| {
         let response = http_client()
             .post(format!("{base}/v1/conversations/{conversation}/messages"))

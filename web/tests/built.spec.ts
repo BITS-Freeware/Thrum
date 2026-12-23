@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { createGroup, openConversation, register, send } from "./helpers";
+import { accept, createGroup, openConversation, register, send } from "./helpers";
 
 test.use({ baseURL: "http://127.0.0.1:8082" });
 
@@ -34,6 +34,7 @@ test("the built client works under the server's security policy", async ({ brows
   await register(ada, "ada");
   await register(ben, "ben");
   await createGroup(ada, "built", ["ben"]);
+  await accept(ben, "ada");
   await expect(ben.getByRole("link", { name: "built", exact: true })).toBeVisible({
     timeout: 20_000,
   });

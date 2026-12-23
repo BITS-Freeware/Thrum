@@ -54,6 +54,7 @@ async fn sync_after_a_missed_add_does_not_fork_the_group() {
     let bob = user(&client, dir.path(), "bob").await;
     let carol = user(&client, dir.path(), "carol").await;
     let dave = user(&client, dir.path(), "dave").await;
+    server.introduce().await;
     let conv = alice
         .create_conversation(&["bob".into(), "carol".into()], "")
         .await

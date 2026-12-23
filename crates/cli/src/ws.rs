@@ -31,6 +31,18 @@ pub fn frame_is_live() -> bool {
     LIVE.try_with(|live| *live).unwrap_or(true)
 }
 
+/// Why `recv` returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Received {
+    /// The time is up, the first message came with `once`, or the server
+    /// closed the connection.
+    Done,
+    /// Something changed on the server that no message says (decision
+    /// 0026): the caller looks at the requests and syncs, and may then
+    /// receive again.
+    Changed,
+}
+
 /// How `recv` behaves.
 #[derive(Debug, Clone, Copy)]
 pub struct RecvOptions {
@@ -43,7 +55,8 @@ pub struct RecvOptions {
 /// Connect to the server, authenticate, interpret one payload at a time,
 /// print what the interpreter returns, and acknowledge each message it
 /// handled. Returns the interpreter's error, with the message left
-/// queued, when it could not handle one.
+/// queued, when it could not handle one. It also returns when the server
+/// says something else changed, once every acknowledgement is confirmed.
 ///
 /// With `once`, the call returns after the server confirms the first
 /// acknowledgement, which makes scripts and tests deterministic.
@@ -52,7 +65,7 @@ pub async fn recv(
     options: &RecvOptions,
     interpret: impl AsyncFnMut(&str, &str, &str, &[u8]) -> Result<Option<String>, String>,
     emit: impl FnMut(String),
-) -> Result<(), String> {
+) -> Result<Received, String> {
     run(session, options, false, interpret, emit).await
 }
 
@@ -71,7 +84,10 @@ pub async fn drain(
         once: false,
         timeout_secs: DRAIN_TIMEOUT_SECS,
     };
-    run(session, &options, true, interpret, emit).await
+    // The caller looks at the server's state next anyway.
+    run(session, &options, true, interpret, emit)
+        .await
+        .map(|_| ())
 }
 
 async fn run(
@@ -80,7 +96,7 @@ async fn run(
     until_caught_up: bool,
     mut interpret: impl AsyncFnMut(&str, &str, &str, &[u8]) -> Result<Option<String>, String>,
     mut emit: impl FnMut(String),
-) -> Result<(), String> {
+) -> Result<Received, String> {
     let url = ws_url(&session.server)?;
     let stream = tokio_tungstenite::connect_async_tls_with_config(
         url,
@@ -103,14 +119,20 @@ async fn run(
     let mut awaiting_ack: Option<String> = None;
     let mut unconfirmed = HashSet::new();
     let mut caught_up = false;
+    let mut changed = false;
     loop {
-        if until_caught_up && caught_up && unconfirmed.is_empty() {
-            return Ok(());
+        if caught_up && unconfirmed.is_empty() {
+            if until_caught_up {
+                return Ok(Received::Done);
+            }
+            if changed {
+                return Ok(Received::Changed);
+            }
         }
         let incoming = tokio::time::timeout_at(deadline, source.next()).await;
         match incoming {
-            Err(_elapsed) => return Ok(()), // quiet for the whole timeout
-            Ok(None) => return Ok(()),      // server closed the connection
+            Err(_elapsed) => return Ok(Received::Done), // quiet for the whole timeout
+            Ok(None) => return Ok(Received::Done),      // server closed the connection
             Ok(Some(Err(error))) => return Err(format!("websocket error: {error}")),
             Ok(Some(Ok(Message::Text(text)))) => {
                 let Ok(frame) = serde_json::from_str::<ServerFrame>(text.as_str()) else {
@@ -151,9 +173,7 @@ async fn run(
                             },
                         )
                         .await?;
-                        if until_caught_up {
-                            unconfirmed.insert(message_id.clone());
-                        }
+                        unconfirmed.insert(message_id.clone());
                         if options.once {
                             awaiting_ack = Some(message_id);
                         }
@@ -161,10 +181,11 @@ async fn run(
                     ServerFrame::AckOk { message_id } => {
                         unconfirmed.remove(&message_id);
                         if options.once && awaiting_ack.as_deref() == Some(message_id.as_str()) {
-                            return Ok(());
+                            return Ok(Received::Done);
                         }
                     }
                     ServerFrame::CaughtUp => caught_up = true,
+                    ServerFrame::Changed => changed = true,
                 }
             }
             Ok(Some(Ok(_))) => {} // binary, ping and pong frames

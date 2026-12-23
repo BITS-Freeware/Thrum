@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use thrum_cli::api::Client;
+use thrum_cli::api::{Client, JoinRequest};
 use thrum_cli::chat::Chat;
 use thrum_cli::session::{self, Session};
-use thrum_cli::ws::{RecvOptions, recv};
+use thrum_cli::ws::{Received, RecvOptions, recv};
 
 /// Thrum command line client.
 #[derive(Parser)]
@@ -140,6 +140,19 @@ enum Command {
         #[arg(long)]
         token: String,
     },
+    /// List the requests to join a conversation that wait for your answer.
+    Requests,
+    /// Accept a request to join a conversation.
+    Accept {
+        #[arg(long)]
+        conversation: String,
+    },
+    /// Decline a request to join a conversation. Nobody is told. Use `block`
+    /// to stop someone from asking again.
+    Decline {
+        #[arg(long)]
+        conversation: String,
+    },
     /// Block a user: no new shared conversations with them.
     Block {
         #[arg(long)]
@@ -150,6 +163,8 @@ enum Command {
         #[arg(long)]
         user: String,
     },
+    /// List the users you block.
+    Blocks,
     /// Join trusted devices to all groups, drop revoked ones, and top up key packages.
     Sync,
     /// Allow a device identity into this account's conversations.
@@ -253,6 +268,7 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
                 None => chat.send_text(conversation, text).await?,
             };
             thrum_cli::outln!("sent {id}");
+            note_if_alone(&chat, conversation);
         }
         Command::Edit { message, text } => {
             let session = load_session(&cli.state_file, base)?;
@@ -283,6 +299,7 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             let chat = Chat::open(client, session, &cli.state_file)?;
             let id = chat.send_attachment(conversation, file).await?;
             thrum_cli::outln!("sent {id}");
+            note_if_alone(&chat, conversation);
         }
         Command::Fetch { message, out } => {
             let session = load_session(&cli.state_file, base)?;
@@ -332,18 +349,17 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
                     result => break result?,
                 }
             }
-            if let Err(error) = chat.sync().await {
-                thrum_cli::errln!("note: sync failed: {error}");
-            }
+            look_around(&chat).await;
             if *once && shown > 0 {
                 return Ok(());
             }
+            let started = std::time::Instant::now();
             loop {
                 let result = recv(
                     &chat.session,
                     &RecvOptions {
                         once: *once,
-                        timeout_secs: *timeout,
+                        timeout_secs: timeout.saturating_sub(started.elapsed().as_secs()),
                     },
                     async |conversation: &str, message_id: &str, sender: &str, payload: &[u8]| {
                         chat.interpret(conversation, message_id, sender, payload)
@@ -356,7 +372,11 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
                 // it is dropped, so this ends.
                 match result {
                     Err(error) if thrum_cli::chat::is_early(&error) => {}
-                    result => break result?,
+                    Ok(Received::Changed) => look_around(&chat).await,
+                    result => {
+                        result?;
+                        break;
+                    }
                 }
             }
         }
@@ -402,6 +422,26 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
                 "joined conversation {conversation} on the server; run `recv` to catch up"
             );
         }
+        Command::Requests => {
+            let session = load_session(&cli.state_file, base)?;
+            let requests = client.requests(&session.token).await?;
+            if requests.is_empty() {
+                thrum_cli::outln!("no requests");
+            }
+            for request in &requests {
+                thrum_cli::outln!("{}", request_line(request));
+            }
+        }
+        Command::Accept { conversation } => {
+            let session = load_session(&cli.state_file, base)?;
+            client.accept_request(&session.token, conversation).await?;
+            thrum_cli::outln!("accepted {conversation}; run `recv` to catch up");
+        }
+        Command::Decline { conversation } => {
+            let session = load_session(&cli.state_file, base)?;
+            client.decline_request(&session.token, conversation).await?;
+            thrum_cli::outln!("declined {conversation}");
+        }
         Command::Block { user } => {
             let session = load_session(&cli.state_file, base)?;
             let chat = Chat::open(client, session, &cli.state_file)?;
@@ -413,6 +453,12 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             let chat = Chat::open(client, session, &cli.state_file)?;
             chat.unblock(user).await?;
             thrum_cli::outln!("unblocked {user}");
+        }
+        Command::Blocks => {
+            let session = load_session(&cli.state_file, base)?;
+            for name in client.blocks(&session.token).await? {
+                thrum_cli::outln!("{}", thrum_cli::display::clean(&name));
+            }
         }
         Command::Sync => {
             let session = load_session(&cli.state_file, base)?;
@@ -475,6 +521,45 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Let new devices and people into the groups, and say who asks to be let
+/// in with this user. A failure is noted: receiving goes on without it.
+async fn look_around(chat: &Chat) {
+    if let Err(error) = chat.sync().await {
+        thrum_cli::errln!("note: sync failed: {error}");
+    }
+    match chat.requests().await {
+        Ok(requests) => {
+            for request in &requests {
+                thrum_cli::errln!("{}", request_line(request));
+            }
+        }
+        Err(error) => thrum_cli::errln!("note: could not look for requests: {error}"),
+    }
+}
+
+/// Say that a message just sent reached nobody else.
+fn note_if_alone(chat: &Chat, conversation: &str) {
+    if chat.is_alone(conversation) {
+        thrum_cli::errln!(
+            "note: nobody else has joined this conversation yet, and whoever joins later cannot read this"
+        );
+    }
+}
+
+/// A request to join a conversation, with what to run to answer it.
+fn request_line(request: &JoinRequest) -> String {
+    let JoinRequest {
+        conversation_id: id,
+        from,
+        members,
+    } = request;
+    let people = if *members == 1 { "member" } else { "members" };
+    thrum_cli::display::clean(&format!(
+        "{from} asks you to join a conversation ({members} {people}): \
+         `thrum accept --conversation {id}` or `thrum decline --conversation {id}`"
+    ))
 }
 
 fn report_lines(report: &thrum_cli::chat::SyncReport) {
