@@ -61,7 +61,7 @@ fn the_one_suite_is_the_hybrid_one() {
         CIPHERSUITE,
         Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519
     );
-    assert_eq!(CIPHERSUITE as u16, 0x004F);
+    assert_eq!(CIPHERSUITE as u16, 0x0010);
 }
 
 #[test]
@@ -89,13 +89,13 @@ fn every_key_package_and_group_uses_the_hybrid_suite() {
     }
 
     alice.create_group("conv").unwrap();
-    assert_eq!(alice.group_ciphersuite("conv").unwrap(), 0x004F);
+    assert_eq!(alice.group_ciphersuite("conv").unwrap(), 0x0010);
     let (_commit, welcome) = alice
         .add_members("conv", &[bob.new_key_package().unwrap()])
         .unwrap();
     bob.process_welcome("conv", &welcome.unwrap(), &roster_of(&[&alice, &bob]))
         .unwrap();
-    assert_eq!(bob.group_ciphersuite("conv").unwrap(), 0x004F);
+    assert_eq!(bob.group_ciphersuite("conv").unwrap(), 0x0010);
 
     // Messages still flow both ways under the hybrid suite.
     let wire = bob.encrypt("conv", b"hello").unwrap();
@@ -199,12 +199,15 @@ fn state_from_before_the_switch_is_refused_with_a_clear_error() {
     assert!(DeviceCrypto::from_json(&current).is_ok());
 
     let mut value: serde_json::Value = serde_json::from_str(&current).unwrap();
-    assert_eq!(value["ciphersuite"], 0x004F);
+    assert_eq!(value["ciphersuite"], 0x0010);
     value.as_object_mut().unwrap().remove("ciphersuite");
     let unmarked = value.to_string();
     value["ciphersuite"] = 0x0001.into();
     let classical = value.to_string();
-    for old in [unmarked, classical] {
+    // The number this suite had before the draft that OpenMLS 0.10 follows.
+    value["ciphersuite"] = 0x004F.into();
+    let renumbered = value.to_string();
+    for old in [unmarked, classical, renumbered] {
         let error = DeviceCrypto::from_json(&old).err().expect("refused");
         assert!(matches!(error, MlsError::OldState));
         assert!(error.to_string().contains("start over"), "{error}");

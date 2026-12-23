@@ -395,8 +395,9 @@ pub async fn undelivered_page(
         crate::db::Backend::Postgres => "m.seq",
     };
     let (after_time, after_order) = after.unwrap_or((i64::MIN, i64::MIN));
-    let rows = sqlx::query_as::<_, (String, String, Vec<u8>, i64, String, i64)>(&format!(
-        "SELECT m.id, m.conversation_id, m.payload, m.created_at,
+    let rows = sqlx::query_as::<_, (String, String, Vec<u8>, i64, String, i64)>(
+        sqlx::AssertSqlSafe(format!(
+            "SELECT m.id, m.conversation_id, m.payload, m.created_at,
                 COALESCE(m.sender_name, u.username), CAST({tiebreak} AS BIGINT)
          FROM deliveries d
          JOIN messages m ON m.id = d.message_id
@@ -407,7 +408,8 @@ pub async fn undelivered_page(
            AND d.queued_at >= $5
          ORDER BY m.created_at, {tiebreak}
          LIMIT $4"
-    ))
+        )),
+    )
     .bind(device_id)
     .bind(after_time)
     .bind(after_order)

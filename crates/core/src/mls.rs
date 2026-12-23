@@ -26,15 +26,22 @@ use tls_codec::{DeserializeBytes as TlsDeserializeBytes, Serialize as TlsSeriali
 /// Ed25519 signatures as before. Clients create, join and accept nothing
 /// else, and the server stores no key package of another suite.
 ///
-/// The code point, `0x004F`, is provisional: it comes from the IETF draft
-/// `draft-ietf-mls-pq-ciphersuites`. Moving to the final one is issue #63.
+/// The code point, `0x0010`, is the one draft 08 of the IETF's
+/// `draft-ietf-mls-pq-ciphersuites` asks IANA for. It is final once IANA has
+/// assigned it (issue #63).
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
 
 /// The leaf capabilities of every key package and group this device makes:
 /// only [`CIPHERSUITE`], so no leaf claims to speak a suite Thrum refuses.
 /// `extensions` lists the non-default extensions the leaf supports.
 fn capabilities(extensions: Option<&[ExtensionType]>) -> Capabilities {
-    Capabilities::new(None, Some(&[CIPHERSUITE]), extensions, None, None)
+    Capabilities::new(
+        None,
+        Some(&[CIPHERSUITE]),
+        extensions,
+        None,
+        Some(&[CredentialType::Basic]),
+    )
 }
 
 /// What a client writes into its saved state so a later version can tell

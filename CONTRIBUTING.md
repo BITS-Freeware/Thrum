@@ -5,7 +5,7 @@ and trustworthy are welcome.
 
 ## Building and testing
 
-Rust 1.91 (the version in `rust-toolchain.toml`) and Node 22.
+Rust 1.100 (the version in `rust-toolchain.toml`) and Node 26.
 
 ```sh
 cargo fmt --all -- --check   # formatting

@@ -7,7 +7,7 @@
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
-use rand::RngCore;
+use rand::Rng;
 use sha2::Digest as _;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -79,8 +79,8 @@ pub fn is_blob_id(id: &str) -> bool {
 ///
 /// Returns the ciphertext with the 16-byte GCM tag appended.
 pub fn encrypt_file(key: &FileKey, blob_id: &str, plaintext: &[u8]) -> Vec<u8> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key.key));
-    let nonce = Nonce::from_slice(&key.nonce);
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key.key));
+    let nonce = &Nonce::from(key.nonce);
     cipher
         .encrypt(
             nonce,
@@ -98,8 +98,8 @@ pub fn decrypt_file(key: &FileKey, blob_id: &str, ciphertext: &[u8]) -> Option<V
     if ciphertext.len() < TAG_LEN {
         return None;
     }
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key.key));
-    let nonce = Nonce::from_slice(&key.nonce);
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key.key));
+    let nonce = &Nonce::from(key.nonce);
     cipher
         .decrypt(
             nonce,

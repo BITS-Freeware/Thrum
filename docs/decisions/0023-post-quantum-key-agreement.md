@@ -38,7 +38,7 @@ carry existing conversations, key packages or client state forward.
    Its KEM is X-Wing, which combines ML-KEM-768 and X25519, so a break of
    either half leaves the other standing. The AEAD, hash and signature
    scheme are those of the old suite, so only key agreement changes. The
-   implementation is `openmls_rust_crypto` 0.6 with its
+   implementation is `openmls_rust_crypto` with its
    `draft-ietf-mls-pq-ciphersuites` feature, which uses the RustCrypto
    `ml-kem` and `x-wing` crates through `hpke-rs`. These crates are already
    in `Cargo.lock`, build for `wasm32-unknown-unknown`, and add no second
@@ -69,7 +69,11 @@ carry existing conversations, key packages or client state forward.
    once one is, it needs a way to move live groups to a new suite. That
    switch is tracked in issue #63, to be done before the first
    deployment that has to keep its data, or replaced then by a decision
-   on how live groups change suite.
+   on how live groups change suite. *(2026-12-23: with OpenMLS 0.10 the
+   number is `0x0010`, which draft 08 asks IANA for, and the way MLS derives
+   keys for X-Wing follows `draft-ietf-hpke-pq`. State and key packages with
+   the old number are refused like those of another suite. Issue #63 stays
+   open until IANA has assigned the number.)*
 
 5. **Large handshake messages travel as blobs.** Hybrid key material is
    larger: a key package grows from 297 to 2,667 bytes, and a Welcome with

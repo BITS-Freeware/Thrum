@@ -9,7 +9,7 @@ use std::io;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use rand::RngCore;
+use rand::Rng;
 use sqlx::AnyPool;
 
 use crate::accounts::now;

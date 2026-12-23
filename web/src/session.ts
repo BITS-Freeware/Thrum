@@ -31,14 +31,19 @@ import { initWasm } from "./wasmModule";
 import { Api, ApiError, type ConversationInfo, type Session } from "./api";
 import {
   LOCAL_NOTE,
+  clearDeviceJson,
+  clearSession,
   getMessage,
   loadConversations,
   loadDeviceJson,
   loadMeta,
+  loadSession,
   saveDeviceJson,
   saveConversation,
   saveMessage,
   saveMeta,
+  saveSession,
+  wipeEverything,
   type StoredAttachment,
   type StoredConversation,
   type StoredMessage,
@@ -176,7 +181,6 @@ export class CryptoSession {
    */
   static async restore(server: string): Promise<CryptoSession | null> {
     await initWasm();
-    const { loadSession } = await import("./db");
     const stored = await loadSession();
     if (!stored) return null;
     const api = new Api(server);
@@ -222,7 +226,6 @@ export class CryptoSession {
   /** Store the session and the serialized device keys in IndexedDB. */
   private async persist(): Promise<void> {
     if (!this.session || !this.device) return;
-    const { saveSession } = await import("./db");
     await saveSession(this.session);
     await saveDeviceJson(this.session.username, this.device.toJSON());
   }
@@ -253,7 +256,6 @@ export class CryptoSession {
   /** Log out: revoke the session on the server and drop the keys. */
   async logout(): Promise<void> {
     if (!this.session) return;
-    const { clearSession, clearDeviceJson, wipeEverything } = await import("./db");
     try {
       await this.api.logout();
     } catch {

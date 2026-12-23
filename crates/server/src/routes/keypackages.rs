@@ -224,25 +224,25 @@ pub async fn fetch(
     let one_time = if over_ceiling {
         None
     } else {
-        sqlx::query_scalar::<_, Vec<u8>>(&format!(
+        sqlx::query_scalar::<_, Vec<u8>>(sqlx::AssertSqlSafe(format!(
             "DELETE FROM key_packages WHERE id = (
                  SELECT kp.id FROM key_packages kp
                  WHERE kp.device_id = $1 AND kp.last_resort = 0
                  ORDER BY kp.created_at, {tiebreak} LIMIT 1
              )
              RETURNING content"
-        ))
+        )))
         .bind(&device_id)
         .fetch_optional(&mut *tx)
         .await?
     };
     let content = match one_time {
         Some(content) => content,
-        None => sqlx::query_scalar::<_, Vec<u8>>(&format!(
+        None => sqlx::query_scalar::<_, Vec<u8>>(sqlx::AssertSqlSafe(format!(
             "SELECT kp.content FROM key_packages kp
              WHERE kp.device_id = $1 AND kp.last_resort = 1
              ORDER BY kp.created_at DESC, {tiebreak} DESC LIMIT 1"
-        ))
+        )))
         .bind(&device_id)
         .fetch_optional(&mut *tx)
         .await?
@@ -303,12 +303,12 @@ pub async fn list_own(
         crate::db::Backend::Sqlite => "kp.rowid",
         crate::db::Backend::Postgres => "kp.seq",
     };
-    let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(&format!(
+    let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT kp.id, kp.content, kp.last_resort FROM key_packages kp
          JOIN devices d ON d.id = kp.device_id
          WHERE kp.device_id = $1 AND d.revoked_at IS NULL
          ORDER BY kp.created_at, {tiebreak}"
-    ))
+    )))
     .bind(&authed.device_id)
     .fetch_all(&state.db)
     .await?;

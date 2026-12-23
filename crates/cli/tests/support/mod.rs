@@ -150,7 +150,7 @@ impl Server {
         for (table, column, kind) in columns {
             if ["blob", "bytea"].contains(&kind.as_str()) {
                 let query = format!("SELECT {column} FROM {table} WHERE {column} IS NOT NULL");
-                let rows: Vec<Vec<u8>> = sqlx::query_scalar(&query)
+                let rows: Vec<Vec<u8>> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
                     .fetch_all(db)
                     .await
                     .expect("bytes");
@@ -159,7 +159,7 @@ impl Server {
                 let query = format!(
                     "SELECT CAST({column} AS TEXT) FROM {table} WHERE {column} IS NOT NULL"
                 );
-                let rows: Vec<String> = sqlx::query_scalar(&query)
+                let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
                     .fetch_all(db)
                     .await
                     .expect("text");

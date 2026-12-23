@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use rand::RngCore;
+use rand::Rng;
 use thrum_core::attachment::{FileKey, KEY_LEN, NONCE_LEN, sha256_hex};
 use thrum_core::envelope::{
     AppMessage, Envelope, Kind, MESSAGE_MAX_BYTES, Outgoing, decode_envelope,

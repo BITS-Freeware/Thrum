@@ -67,7 +67,9 @@ async fn on_server(admin: &str, statement: &str) -> Result<(), sqlx::Error> {
     use sqlx::Connection as _;
     sqlx::any::install_default_drivers();
     let mut connection = sqlx::AnyConnection::connect(admin).await?;
-    sqlx::query(statement).execute(&mut connection).await?;
+    sqlx::query(sqlx::AssertSqlSafe(statement.to_string()))
+        .execute(&mut connection)
+        .await?;
     connection.close().await
 }
 

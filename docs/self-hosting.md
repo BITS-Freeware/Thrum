@@ -9,7 +9,7 @@ directory.
 ## Requirements
 
 - Linux, macOS, or any POSIX system (or Docker)
-- Rust 1.91 and Node 22 when building from source
+- Rust 1.100 and Node 26 when building from source
 - No database server required: SQLite is the default backend
 - PostgreSQL 14+ if you prefer it (see below)
 
@@ -74,7 +74,7 @@ database password: the URL appears in its output as `user:***@host`.
 
 ## From source
 
-Building needs Rust 1.91 (`rust-toolchain.toml` selects it) and Node 22
+Building needs Rust 1.100 (`rust-toolchain.toml` selects it) and Node 26
 for the web client. The web client is optional; the CLI works without it.
 The wasm package is built from the `thrum-wasm` crate; it is not stored
 in git.
@@ -353,6 +353,15 @@ but conversations from before cannot be read, and each client starts over:
 the CLI refuses its old state and names the files to remove (then log in
 again), and the web client offers to start over, which clears its browser
 storage.
+
+The Compose file's `postgres` profile moves from PostgreSQL 17 to 19 in the
+same version. A newer server does not open an older one's data. Before you
+pull the new file, write a dump with
+`docker compose exec postgres pg_dump -U thrum thrum > thrum.sql`. Then stop
+everything, and rename or remove the `thrum-postgres` volume. With the new
+file, start `postgres` alone, load the dump with
+`docker compose exec -T postgres psql -U thrum thrum < thrum.sql`, and start
+the rest.
 
 ## What the operator can and cannot see
 

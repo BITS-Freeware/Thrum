@@ -315,9 +315,9 @@ async fn export_records(
     .collect();
 
     let order = message_order(state.backend);
-    let until: i64 = sqlx::query_scalar(&format!(
+    let until: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT CAST(COALESCE(MAX({order}), 0) AS BIGINT) FROM messages m"
-    ))
+    )))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -376,7 +376,7 @@ async fn export_page(
 ) -> Result<(Vec<serde_json::Value>, Option<(i64, i64)>), sqlx::Error> {
     let order = message_order(cursor.state.backend);
     let (after_time, after_order) = cursor.after.unwrap_or((i64::MIN, i64::MIN));
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         SELECT m.id, m.conversation_id, m.created_at, m.payload,
                COALESCE(m.sender_name, u.username) AS sender_name,
@@ -397,7 +397,7 @@ async fn export_page(
         ORDER BY m.created_at, {order}
         LIMIT $4
         "#
-    ))
+    )))
     .bind(cursor.user_id)
     .bind(after_time)
     .bind(after_order)

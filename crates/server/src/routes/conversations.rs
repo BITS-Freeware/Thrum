@@ -320,7 +320,7 @@ pub(crate) async fn blocked_among(
         "SELECT user_id, blocked_user_id FROM blocks
          WHERE user_id IN ({placeholders}) OR blocked_user_id IN ({placeholders})"
     );
-    let mut query = sqlx::query_as::<_, (i64, i64)>(&sql);
+    let mut query = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(sql));
     for id in newcomers {
         query = query.bind(id);
     }

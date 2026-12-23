@@ -91,7 +91,7 @@ async fn send(app: &TestApp, token: &str, conv: &str, payload: &[u8]) -> reqwest
 }
 
 async fn count(app: &TestApp, sql: &str) -> i64 {
-    sqlx::query_scalar::<_, i64>(sql)
+    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.to_string()))
         .fetch_one(&app.state.db)
         .await
         .unwrap()
