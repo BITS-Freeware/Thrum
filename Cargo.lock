@@ -41,6 +41,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -3914,6 +3915,7 @@ dependencies = [
 name = "thrum-cli"
 version = "0.2.2"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "clap",
  "futures-util",
@@ -3924,7 +3926,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "thrum-core",
@@ -3952,6 +3953,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "wasm-bindgen-test",
+ "zeroize",
 ]
 
 [[package]]

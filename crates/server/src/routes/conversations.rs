@@ -10,11 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thrum_core::UserName;
 use thrum_core::protocol::ServerFrame;
+use thrum_core::roster::MAX_REJOINED;
 
 use crate::auth;
 use crate::error::ApiError;
 use crate::frames::encode_payload;
-use crate::messages;
+use crate::messages::{self, MlsEpoch};
 use crate::state::AppState;
 
 /// Longest group name a server accepts.
@@ -139,6 +140,9 @@ pub async fn list(
 pub struct SendQuery {
     /// Set when the payload is an MLS commit: the epoch it was built in.
     pub commit_epoch: Option<u64>,
+    /// Set when the payload is an application message: the epoch it was
+    /// encrypted in.
+    pub epoch: Option<u64>,
     /// With `commit_epoch`: comma-separated device ids this commit welcomes
     /// back after they asked to rejoin.
     pub rejoined: Option<String>,
@@ -147,7 +151,9 @@ pub struct SendQuery {
 /// `POST /v1/conversations/{conversation_id}/messages`: store an opaque
 /// payload and deliver it to the other member devices. With
 /// `?commit_epoch=N` the payload is a commit for epoch N, taken only if no
-/// other commit took that epoch first (see [`messages::store_message`]).
+/// other commit took that epoch first. With `?epoch=N` it is a message
+/// encrypted in epoch N, taken only while no commit has taken that epoch
+/// (see [`messages::store_message`] and [`messages::MlsEpoch`]).
 pub async fn send_message(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -177,6 +183,12 @@ pub async fn send_message(
     if member.is_none() {
         return Err(ApiError::not_found());
     }
+    let epoch = match (query.commit_epoch, query.epoch) {
+        (Some(_), Some(_)) => return Err(ApiError::bad_request("two_epochs")),
+        (Some(epoch), None) => Some(MlsEpoch::Commit(epoch)),
+        (None, Some(epoch)) => Some(MlsEpoch::Message(epoch)),
+        (None, None) => None,
+    };
     let rejoined: Vec<String> = query
         .rejoined
         .as_deref()
@@ -194,7 +206,7 @@ pub async fn send_message(
         (authed.user_id, &authed.device_id),
         &body,
         state.cfg.queued_bytes_per_account,
-        query.commit_epoch,
+        epoch,
         &rejoined,
     )
     .await?;
@@ -374,9 +386,6 @@ pub(crate) async fn conversation_info(
         rejoin,
     })
 }
-
-/// The most devices one commit may say it welcomes back.
-const MAX_REJOINED: usize = 64;
 
 /// `POST /v1/conversations/{conversation_id}/rejoin`: the calling device
 /// refused a membership change it saw late and dropped its copy of the

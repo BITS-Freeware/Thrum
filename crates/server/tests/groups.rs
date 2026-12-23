@@ -458,3 +458,55 @@ async fn only_the_admin_can_remove_members_and_revoke_invites() {
     let members = joined.json::<Value>().await.unwrap()["members"].clone();
     assert!(members.as_array().unwrap().iter().any(|m| m == "carol"));
 }
+
+/// Two ways left to bring a blocked pair together: the blocker redeeming an
+/// invite of the person they blocked, and the admin adding either of them
+/// to a conversation the other is in already.
+#[tokio::test]
+async fn a_block_holds_in_both_directions_for_invites_and_adds() {
+    let app = TestApp::spawn().await;
+    let alice = user(&app, "alice").await;
+    let bob = user(&app, "bob").await;
+    let carol = user(&app, "carol").await;
+    let token = |session: &Value| session["token"].as_str().unwrap().to_string();
+    let post = async |session: &Value, path: &str, body: Value| {
+        app.client
+            .post(app.url(path))
+            .bearer_auth(token(session))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    };
+    let blocked = post(&alice, "/v1/blocks", json!({ "username": "bob" })).await;
+    assert_eq!(blocked.status(), 204);
+
+    let of_bob = conversation(&app, &bob, &[]).await;
+    let path = format!("/v1/conversations/{of_bob}/invites");
+    let invite: Value = post(&bob, &path, json!({})).await.json().await.unwrap();
+    let redeem = async || {
+        let body = json!({ "token": invite["token"] });
+        post(&alice, "/v1/invites/redeem", body).await.status()
+    };
+    assert_eq!(redeem().await, 403, "the blocker redeems a blocked invite");
+
+    // Carol, whom nobody blocked, brings them together or tries to.
+    let with_alice = conversation(&app, &carol, &["alice"]).await;
+    let with_bob = conversation(&app, &carol, &["bob"]).await;
+    for (conversation, newcomer) in [(&with_alice, "bob"), (&with_bob, "alice")] {
+        let path = format!("/v1/conversations/{conversation}/members");
+        let response = post(&carol, &path, json!({ "members": [newcomer] })).await;
+        assert_eq!(response.status(), 403, "adding {newcomer}");
+    }
+    let empty = conversation(&app, &carol, &[]).await;
+    let path = format!("/v1/conversations/{empty}/members");
+    let response = post(&carol, &path, json!({ "members": ["alice", "bob"] })).await;
+    assert_eq!(response.status(), 403, "adding both at once");
+
+    // Lifting it opens every way again.
+    let response = app.delete("/v1/blocks/bob", Some(&token(&alice))).await;
+    assert_eq!(response.status(), 204);
+    assert_eq!(redeem().await, 200, "the invite was not spent meanwhile");
+    let response = post(&carol, &path, json!({ "members": ["alice", "bob"] })).await;
+    assert!(response.status().is_success());
+}

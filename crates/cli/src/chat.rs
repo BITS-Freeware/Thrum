@@ -8,14 +8,13 @@ use std::sync::Mutex;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rand::RngCore;
-use sha2::{Digest, Sha256};
-use thrum_core::attachment::{FileKey, KEY_LEN, NONCE_LEN};
+use thrum_core::attachment::{FileKey, KEY_LEN, NONCE_LEN, sha256_hex};
 use thrum_core::envelope::{
     AppMessage, Envelope, Kind, MESSAGE_MAX_BYTES, Outgoing, decode_envelope,
 };
 use thrum_core::membership::ServerRoster;
 use thrum_core::mls::{DeviceCrypto, Incoming, split_identity};
-use thrum_core::roster::{RosterAction, departed_members, plan_rejoins, plan_roster};
+use thrum_core::roster::{MAX_REJOINED, RosterAction, departed_members, plan_rejoins, plan_roster};
 
 use crate::api::Client;
 use crate::lock::DeviceLock;
@@ -80,6 +79,10 @@ pub struct Chat {
 /// dropped at once. The bound keeps a server that keeps reordering from
 /// stopping every connection at the same place.
 pub const EARLY_TRIES: u32 = 3;
+
+/// How many times one application message is encrypted before the send
+/// fails, when each time a commit took the group's epoch first.
+const SEND_TRIES: u32 = 5;
 
 /// How many times a blob that holds MLS bytes is downloaded before a copy
 /// that does not match its digest counts as never sent.
@@ -596,7 +599,7 @@ impl Chat {
             // lost, the next sync adds these devices again.
             let pending = self
                 .crypto
-                .stage_add_members(conversation_id, &packages)
+                .stage_add_members(conversation_id, &packages, &rejoins)
                 .map_err(|error| error.to_string())?;
             if self.send_staged(conversation_id, &pending).await? {
                 for identity in added {
@@ -655,6 +658,11 @@ impl Chat {
         let mut identities = Vec::new();
         let mut packages = Vec::new();
         for (identity, device_id) in to_replace {
+            // One commit answers a limited number; the next sync does the
+            // rest.
+            if identities.len() == MAX_REJOINED {
+                break;
+            }
             if changed_keys.contains(&identity) {
                 continue;
             }
@@ -961,6 +969,70 @@ impl Chat {
         }
     }
 
+    /// Encrypt an application payload in the group's current epoch and send
+    /// it. The server refuses one whose epoch a commit already took
+    /// (decision 0024); this device then applies the commit and encrypts
+    /// again.
+    async fn encrypt_and_send(
+        &self,
+        conversation_id: &str,
+        app_bytes: &[u8],
+    ) -> Result<String, String> {
+        for _ in 0..SEND_TRIES {
+            let epoch = self
+                .crypto
+                .group_epoch(conversation_id)
+                .map_err(|error| error.to_string())?;
+            let wire = self
+                .crypto
+                .encrypt(conversation_id, app_bytes)
+                .map_err(|error| error.to_string())?;
+            self.persist()?;
+            let taken = self
+                .send_mls(Kind::Mls, &wire, async |payload| {
+                    self.client
+                        .send_in_epoch(&self.session.token, conversation_id, payload, epoch)
+                        .await
+                })
+                .await?;
+            if let Some(id) = taken {
+                return Ok(id);
+            }
+            self.catch_up_after_refusal(conversation_id, epoch).await?;
+        }
+        Err("the group kept changing while sending; it was not sent, try again".to_string())
+    }
+
+    /// After the server refused a message because a commit already took
+    /// `refused`, the epoch it was encrypted in, apply that commit. It was
+    /// queued for this device before the refusal if it was ever going to
+    /// be, so a group still in that epoch after a catch-up missed it: the
+    /// account was out of the conversation then. The device asks to be
+    /// welcomed again (decision 0021), and nothing is sent.
+    async fn catch_up_after_refusal(
+        &self,
+        conversation_id: &str,
+        refused: u64,
+    ) -> Result<(), String> {
+        self.catch_up().await?;
+        if !self
+            .crypto
+            .has_group(conversation_id)
+            .map_err(|error| error.to_string())?
+        {
+            return Err("this device has left this conversation's group; it was not sent".into());
+        }
+        if self.left_behind(conversation_id, Some(refused.saturating_add(1)))? {
+            self.ask_to_rejoin(conversation_id).await?;
+            return Err(
+                "this device missed a change to the group and asked to be welcomed again; \
+                 it was not sent"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// Encrypt and send any application message; returns the relay message id.
     async fn send_app(&self, conversation_id: &str, app: &AppMessage) -> Result<String, String> {
         if !self
@@ -974,18 +1046,7 @@ impl Chat {
         }
         self.catch_up().await?;
         let app_bytes = serde_json::to_vec(app).expect("app message serializes");
-        let wire = self
-            .crypto
-            .encrypt(conversation_id, &app_bytes)
-            .map_err(|error| error.to_string())?;
-        self.persist()?;
-        let id = self
-            .send_mls(Kind::Mls, &wire, async |payload| {
-                self.client
-                    .send_message(&self.session.token, conversation_id, payload)
-                    .await
-            })
-            .await?;
+        let id = self.encrypt_and_send(conversation_id, &app_bytes).await?;
         // Remember what this device said, so `edit` and `delete` work at
         // once and read receipts skip own messages.
         let mut store = self.store.lock().expect("store lock");
@@ -1085,13 +1146,14 @@ impl Chat {
             .fetch_blob(&self.session.token, &meta.blob_id)
             .await?
             .ok_or_else(|| "the attachment has expired on the server".to_string())?;
-        let plaintext = thrum_core::attachment::decrypt_file(&key, &meta.blob_id, &ciphertext)
-            .ok_or_else(|| {
-                "the attachment did not decrypt; key and blob do not match".to_string()
-            })?;
-        if sha256_hex(&plaintext) != meta.sha256 {
-            return Err("the attachment failed its checksum; not saving".to_string());
-        }
+        let plaintext = thrum_core::attachment::open_file(
+            &key,
+            &meta.blob_id,
+            &ciphertext,
+            meta.size,
+            &meta.sha256,
+        )
+        .map_err(|error| error.to_string())?;
         match out {
             Some(out) => {
                 if let Some(parent) = out.parent()
@@ -1553,16 +1615,6 @@ fn encode_b64(bytes: &[u8]) -> String {
 
 fn decode_b64(text: &str) -> Result<Vec<u8>, base64::DecodeError> {
     BASE64.decode(text)
-}
-
-/// SHA-256 of some bytes, hex encoded; attachments carry this so receivers
-/// can check what they decrypt against what was sent.
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
 }
 
 /// A fresh 128-bit blob id, hex encoded. Chosen before encryption because

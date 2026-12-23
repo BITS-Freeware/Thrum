@@ -2,11 +2,13 @@ import { defineConfig, devices } from "@playwright/test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-// Two processes back the e2e tests: the Thrum server on 8081 (fresh
-// database every run) and the Vite dev server on 5173, which proxies
-// /v1 to the server. The server binary must be built first:
-//   cargo build -p thrum-server
+// Three processes back the e2e tests: the Thrum server on 8081 (fresh
+// database every run); the Vite dev server on 5173, which proxies /v1 to
+// it; and a second Thrum server on 8082 that serves the built client from
+// dist. The server binary and the client must be built first:
+//   cargo build -p thrum-server && npm run build
 const serverDb = join(tmpdir(), "thrum-playwright.sqlite");
+const builtDb = join(tmpdir(), "thrum-playwright-built.sqlite");
 
 export default defineConfig({
   testDir: "./tests",
@@ -31,7 +33,20 @@ export default defineConfig({
     {
       command: 'rm -f "$THRUM_DB" && exec ../target/debug/thrum-server',
       port: 8081,
-      env: { THRUM_DB: serverDb, THRUM_PORT: "8081" },
+      env: {
+        THRUM_DB: serverDb,
+        THRUM_PORT: "8081",
+        // Every test registers its own accounts, all from one address.
+        THRUM_REGISTER_PER_MINUTE: "1000",
+        THRUM_LOGIN_PER_MINUTE: "1000",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+    {
+      command: 'rm -f "$THRUM_DB" && exec ../target/debug/thrum-server',
+      port: 8082,
+      env: { THRUM_DB: builtDb, THRUM_PORT: "8082", THRUM_WEB_DIR: "dist" },
       stdout: "pipe",
       stderr: "pipe",
     },

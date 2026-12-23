@@ -135,7 +135,9 @@ async fn a_commit_whose_reply_was_lost_is_merged_when_it_comes_back() {
         .await
         .expect("fetch")
         .expect("a package");
-    let pending = offline.stage_add_members(&conv, &[package]).expect("stage");
+    let pending = offline
+        .stage_add_members(&conv, &[package], &[])
+        .expect("stage");
     offline.save(&mls_dir(&alice_path)).expect("save");
     let taken = client
         .send_commit(

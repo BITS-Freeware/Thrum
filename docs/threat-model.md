@@ -164,8 +164,9 @@ A legitimate member who misbehaves.
   that leaf's credential, not from the relay's label. A message from a leaf
   that has since been removed is ignored. *(mitigation: MLS guarantees and
   decision 0014. The CLI membership test relabels one member's ciphertext
-  as another's and checks that it is dropped; forging another leaf's
-  signature is left to OpenMLS and not tested here.)*
+  as another's and checks that it is dropped, and a core test has a member
+  write from another member's leaf, which needs only keys every member
+  holds, and checks that the missing signature stops it.)*
 - Cannot change who is in a group beyond what the server lists: clients merge
   a commit, or join from a welcome, only when every leaf it adds, keeps or
   names is a device the server lists for a member account, with the

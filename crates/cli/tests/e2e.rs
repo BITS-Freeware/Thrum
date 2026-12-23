@@ -3,6 +3,8 @@
 
 mod support;
 
+use thrum_core::envelope::{Envelope, encode_envelope};
+
 use support::{Server, expect_fail, expect_ok, recv_once, recv_until, run_cli};
 
 const PASSWORD_A: &str = "correct horse alpha";
@@ -126,10 +128,9 @@ async fn two_cli_clients_exchange_encrypted_messages() {
     assert!(got.contains("bob: hello alice"), "got: {got:?}");
 
     // The server database never saw plaintext.
-    let db = server.stored_bytes("alice");
-    let db = String::from_utf8_lossy(&db).into_owned();
-    assert!(!db.contains("hello bob"), "plaintext in server db");
-    assert!(!db.contains("hello alice"), "plaintext in server db");
+    server
+        .assert_never_had("alice", &[b"hello bob", b"hello alice"])
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -169,9 +170,9 @@ async fn added_member_cannot_read_earlier_messages() {
     let got = recv_until(&base, &carol, "carol can read this", 4);
     assert!(got.contains("carol can read this"));
 
-    let db = server.stored_bytes("alice");
-    let db = String::from_utf8_lossy(&db).into_owned();
-    assert!(!db.contains("the first secret"), "plaintext in server db");
+    server
+        .assert_never_had("alice", &[b"the first secret", b"carol can read this"])
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -388,9 +389,7 @@ async fn group_names_and_invite_links_flow() {
     assert!(err.contains("404"), "revoked join err: {err:?}");
 
     // The server database never saw plaintext.
-    let db = server.stored_bytes("alice");
-    let db = String::from_utf8_lossy(&db).into_owned();
-    assert!(!db.contains("welcome carol"), "plaintext in server db");
+    server.assert_never_had("alice", &[b"welcome carol"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -493,11 +492,21 @@ async fn edits_deletes_and_read_receipts_flow() {
     let got = recv_until(&base, &alice, "read", 4);
     assert!(got.contains("bob read 1 message(s)"), "got: {got:?}");
 
-    // The server database never saw plaintext.
-    let db = server.stored_bytes("alice");
-    let db = String::from_utf8_lossy(&db).into_owned();
-    assert!(!db.contains("first, edited"), "plaintext in server db");
-    assert!(!db.contains("a reply"), "plaintext in server db");
+    // The server never saw the text, nor that any of this was an edit, a
+    // delete, a reply, or a read receipt.
+    server
+        .assert_never_had(
+            "alice",
+            &[
+                b"first message",
+                b"first, edited",
+                b"a reply",
+                b"\"type\":",
+                b"reply_to",
+                b"message_ids",
+            ],
+        )
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -589,15 +598,9 @@ async fn attachments_flow_end_to_end() {
 
     // The server stored only ciphertext: neither the image bytes nor the
     // file name may appear in the database.
-    let db_bytes = server.stored_bytes("alice");
-    assert!(
-        !db_bytes
-            .windows(plaintext.len())
-            .any(|w| w == plaintext.as_slice()),
-        "image bytes in server db"
-    );
-    let db = String::from_utf8_lossy(&db_bytes);
-    assert!(!db.contains("photo.png"), "file name in server db");
+    server
+        .assert_never_had("alice", &[plaintext.as_slice(), b"photo.png"])
+        .await;
 
     // Nor in any stored blob.
     let entries = std::fs::read_dir(&server.blob_dir).expect("blob dir");
@@ -635,4 +638,24 @@ async fn attachments_flow_end_to_end() {
         err.contains("not in this device's store"),
         "fetch unknown err: {err:?}"
     );
+}
+
+/// The scan the tests above rely on sees text that a client put in an
+/// envelope without encrypting it, both sent and stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scan_finds_text_a_client_failed_to_encrypt() {
+    let server = Server::spawn().await;
+    let base = server.base.clone();
+    let dir = state_dir();
+    let alice = register_and_login(&base, &dir, "alice", PASSWORD_A);
+    let _bob = register_and_login(&base, &dir, "bob", PASSWORD_B);
+    let conversation = create(&base, &alice, "bob");
+    let session = thrum_cli::session::load(std::path::Path::new(&alice)).expect("session");
+    let payload = encode_envelope(&Envelope::mls(b"not encrypted"));
+    thrum_cli::api::Client::new(base)
+        .send_message(&session.token, &conversation, &payload)
+        .await
+        .expect("send");
+    assert_eq!(server.had("not encrypted").await, (true, true));
+    assert_eq!(server.had("never sent").await, (false, false));
 }

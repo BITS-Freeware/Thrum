@@ -10,7 +10,6 @@ import {
   decodeEnvelope,
   decodePayload,
   decodeServerFrame,
-  decryptFile,
   departed_members,
   deviceFromJson,
   encodeAppMessage,
@@ -18,6 +17,8 @@ import {
   encryptFile,
   newFileKey,
   new_device,
+  max_rejoined,
+  openFile,
   plan_rejoins,
   plan_roster,
   prepareEnvelope,
@@ -29,6 +30,7 @@ import { initWasm } from "./wasmModule";
 
 import { Api, ApiError, type ConversationInfo, type Session } from "./api";
 import {
+  LOCAL_NOTE,
   getMessage,
   loadConversations,
   loadDeviceJson,
@@ -63,6 +65,9 @@ type DecodedEnvelope = {
 
 /** Downloads of a message's blob before a copy that does not match counts as never sent. */
 const BLOB_TRIES = 3;
+
+/** Times one message is encrypted before the send fails, when each time a commit took the epoch first. */
+const SEND_TRIES = 5;
 
 /** Bytes of randomness in a blob id: 16 bytes, hex encoded. */
 function newBlobId(): string {
@@ -351,7 +356,7 @@ export class CryptoSession {
     // The welcome goes out only once the server took the commit, so nobody
     // joins a group state that lost to another commit (decision 0018). If
     // it lost, the next sync adds these devices again.
-    const staged = this.device.stage_add_members(conversationId, packages) as unknown as Staged;
+    const staged = this.device.stage_add_members(conversationId, packages, rejoins) as unknown as Staged;
     if (await this.sendStaged(conversationId, staged)) {
       for (const identity of added) {
         await this.noteRoster(conversationId, `${identity} joined this conversation`);
@@ -396,6 +401,8 @@ export class CryptoSession {
     const identities: string[] = [];
     const packages: Uint8Array[] = [];
     for (const identity of toReplace) {
+      // One commit answers a limited number; the next sync does the rest.
+      if (identities.length === max_rejoined()) break;
       if (changedKeys.has(identity)) continue;
       const deviceId = identity.slice(identity.indexOf("#") + 1);
       const packageBytes = await this.api.fetchKeyPackage(deviceId);
@@ -591,7 +598,7 @@ export class CryptoSession {
 
   /**
    * Apply every commit the server took for a conversation before this
-   * call. Reads the server's epoch first; only when this device's group is
+   * call, before planning a change. Reads the server's epoch first; only when this device's group is
    * behind it does it catch up on a fresh connection, so the common case
    * costs one request. True when the group is still behind afterwards: it
    * missed a commit that is not coming (decision 0021).
@@ -610,25 +617,25 @@ export class CryptoSession {
   }
 
   /**
-   * Make sure this device's group has applied every commit the server took
-   * before encrypting to it. A removal the server took but this device has
-   * not applied would leave the removed device able to read what it sends.
-   * A group still behind after a fresh catch-up missed a commit that is
-   * not coming, so the device asks to be welcomed again and does not send.
+   * After the server refused a message because a commit already took the
+   * epoch it was encrypted in, apply that commit so the message can be
+   * encrypted again. Mirrors the CLI's `catch_up_after_refusal`: the commit
+   * was queued for this device before the refusal if it was ever going to
+   * be, so a group that is still in `refused` after a fresh catch-up missed
+   * it. The device then asks to be welcomed again and does not send.
    */
-  private async ensureCurrent(conversationId: string): Promise<void> {
+  private async catchUpAfterRefusal(conversationId: string, refused: number): Promise<void> {
     if (!this.device) throw new Error("not logged in");
-    const stillBehind = await this.applyTakenCommits(conversationId);
+    await this.catchUp?.(Date.now());
     if (!this.device.has_group(conversationId)) {
       throw new Error("this device has left this conversation's group; it was not sent");
     }
-    if (!stillBehind) return;
+    if (this.device.group_epoch(conversationId) > refused) return;
     await this.askToRejoin(conversationId, "missed a change to the group");
     throw new Error(
       "this device missed a change to the group and asked to be welcomed again; it was not sent",
     );
   }
-
 
   /** Device identities waiting for approval, across conversations. */
   async pendingDevices(): Promise<{ conversationId: string; identity: string }[]> {
@@ -725,15 +732,21 @@ export class CryptoSession {
     if (!this.device.has_group(conversationId)) {
       throw new Error("this device has not joined this conversation's group yet");
     }
-    await this.ensureCurrent(conversationId);
     const appBytes = encodeAppMessage(app);
-    const wire = this.device.encrypt(conversationId, appBytes);
-    await this.persist();
-    const id = await this.sendMls("mls", wire, (payload) =>
-      this.api.sendMessage(conversationId, payload),
-    );
-    await this.recordOwnMessage(conversationId, id, app as Record<string, unknown>);
-    return id;
+    for (let attempt = 0; attempt < SEND_TRIES; attempt += 1) {
+      const epoch = this.device.group_epoch(conversationId);
+      const wire = this.device.encrypt(conversationId, appBytes);
+      await this.persist();
+      const id = await this.sendMls("mls", wire, (payload) =>
+        this.api.sendInEpoch(conversationId, payload, epoch),
+      );
+      if (id !== null) {
+        await this.recordOwnMessage(conversationId, id, app as Record<string, unknown>);
+        return id;
+      }
+      await this.catchUpAfterRefusal(conversationId, epoch);
+    }
+    throw new Error("the group kept changing while sending; it was not sent, try again");
   }
 
   /** Remember what this device said, so edits, deletes and receipts work. */
@@ -831,7 +844,8 @@ export class CryptoSession {
 
   /**
    * Fetch, decrypt, checksum-verify and return the attachment of a stored
-   * message. Throws when the blob is gone or the checksum fails.
+   * message. Throws when the blob is gone, or is not the file its sender
+   * declared.
    */
   async fetchAttachment(messageId: string): Promise<{ meta: StoredAttachment; bytes: Uint8Array }> {
     const conversation = await loadConversations();
@@ -844,11 +858,14 @@ export class CryptoSession {
     if (!isBlobId(meta.blobId)) throw new Error("the attachment has an invalid id");
     const ciphertext = await this.api.fetchBlob(meta.blobId);
     if (!ciphertext) throw new Error("the attachment has expired on the server");
-    const plaintext = decryptFile(meta.keyB64, meta.nonceB64, meta.blobId, ciphertext);
-    const digest = await sha256Hex(plaintext);
-    if (digest !== meta.sha256) {
-      throw new Error("the attachment failed its checksum; not saving");
-    }
+    const plaintext = openFile(
+      meta.keyB64,
+      meta.nonceB64,
+      meta.blobId,
+      ciphertext,
+      meta.size,
+      meta.sha256,
+    );
     return { meta, bytes: plaintext };
   }
 
@@ -1280,7 +1297,7 @@ export class CryptoSession {
   private async noteRoster(conversationId: string, text: string): Promise<void> {
     await saveMessage({
       conversationId,
-      messageId: `local-${text}`,
+      messageId: `${LOCAL_NOTE}${text}`,
       sender: "thrum",
       text,
       edited: false,

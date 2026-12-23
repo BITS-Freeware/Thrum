@@ -55,6 +55,20 @@ state saved by 0.2.x: start every client over with fresh state (see
 
 ### Fixed
 
+- A message is taken only in the group's current epoch (decision 0024). The
+  clients send each message with `?epoch=N`, and the server answers `409
+  stale_epoch` when a commit already took that epoch. The client then
+  applies the commit and encrypts the message again. Before, a member who
+  was removed and added again could send into the old group before the new
+  welcome arrived: nobody could read the message, and the CLI reported it as
+  sent. Now that send fails, says so, and asks for a new welcome.
+- Both clients check a downloaded attachment against the size its sender
+  declared as well as its SHA-256, in one place in the core. The per-file
+  key is wiped from memory after use and no longer prints in debug output.
+- The self-hosting guide lists the security headers a proxy must send when
+  it serves the web client's files itself.
+- A sync no longer fails when more than 64 devices have asked to be welcomed
+  again. It answers 64 and leaves the rest for the next sync.
 - `serde_json` is updated to 1.0.157 for RUSTSEC-2026-0649 and
   RUSTSEC-2026-0650. Thrum was not exposed: only the server enables the
   feature they concern, and it never parses untrusted input into the types

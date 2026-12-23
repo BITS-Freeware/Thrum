@@ -269,3 +269,57 @@ async fn a_device_left_behind_by_a_missed_commit_is_welcomed_again() {
         "alice reads the laptop"
     );
 }
+
+/// More devices ask to be welcomed again than one commit may answer. A sync
+/// answers as many as fit instead of failing on all of them, and the next
+/// one answers the rest.
+#[tokio::test]
+async fn more_requests_than_one_commit_may_answer_take_two_syncs() {
+    let count = thrum_core::roster::MAX_REJOINED + 1;
+    let server = Server::spawn_with(thrum_server::config::Config {
+        max_devices_per_account: 0,
+        login_per_minute: 10_000,
+        login_per_account_per_minute: 10_000,
+        messages_per_device_per_minute: 10_000,
+        key_package_fetch_per_caller_per_minute: 10_000,
+        ..Default::default()
+    })
+    .await;
+    let client = Client::new(server.base.clone());
+    let dir = tempfile::tempdir().expect("dir");
+    let (alice, _) = user(&client, dir.path(), "alice").await;
+    client.register("bob", PASSWORD).await.expect("register");
+    let mut bobs = Vec::new();
+    for number in 0..count {
+        bobs.push(
+            device(&client, dir.path(), "bob", &format!("d{number}"))
+                .await
+                .0,
+        );
+    }
+    let conv = alice
+        .create_conversation(&["bob".into()], "")
+        .await
+        .expect("create");
+    for bob in &bobs {
+        client
+            .request_rejoin(&bob.session.token, &conv)
+            .await
+            .expect("ask");
+    }
+    let open = async || {
+        client
+            .conversation_rejoins(&alice.session.token, &conv)
+            .await
+            .expect("list")
+            .len()
+    };
+    assert_eq!(open().await, count);
+    alice
+        .sync()
+        .await
+        .expect("the first sync answers what fits");
+    assert_eq!(open().await, 1);
+    alice.sync().await.expect("the second answers the rest");
+    assert_eq!(open().await, 0);
+}

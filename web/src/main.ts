@@ -8,6 +8,7 @@ import { LiveConnection } from "./live";
 import { CryptoSession } from "./session";
 import { clean, cleanFileName, cleanMessage } from "./text";
 import {
+  LOCAL_NOTE,
   loadConversations,
   loadMessages,
   saveMessage,
@@ -470,6 +471,8 @@ async function renderConversation(conversationId: string): Promise<void> {
   // that this device read them so they are not re-sent on every render.
   const me = session?.current?.username ?? "";
   const unread = messages
+    // Notes this client wrote about who joined or left were never sent.
+    .filter((message) => !message.messageId.startsWith(LOCAL_NOTE))
     .filter((message) => message.sender !== me)
     .filter((message) => !(message.readBy ?? []).includes(me));
   if (unread.length > 0) {

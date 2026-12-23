@@ -1,6 +1,7 @@
 //! One commit per epoch: a commit sent with `?commit_epoch=N` is taken only
 //! if no other commit took epoch N first, a retry of the last commit taken
-//! gets its id again, and a commit goes back to its sender too.
+//! gets its id again, and a commit goes back to its sender too. A message
+//! sent with `?epoch=N` is taken only while no commit took epoch N.
 
 mod common;
 
@@ -39,10 +40,19 @@ async fn send(
     payload: &[u8],
     epoch: Option<u64>,
 ) -> (u16, Option<String>) {
-    let mut path = format!("/v1/conversations/{conversation}/messages");
-    if let Some(epoch) = epoch {
-        path.push_str(&format!("?commit_epoch={epoch}"));
-    }
+    let query = epoch.map_or(String::new(), |epoch| format!("?commit_epoch={epoch}"));
+    send_with(app, session, conversation, payload, &query).await
+}
+
+/// Send a payload with a query string of the caller's.
+async fn send_with(
+    app: &TestApp,
+    session: &Value,
+    conversation: &str,
+    payload: &[u8],
+    query: &str,
+) -> (u16, Option<String>) {
+    let path = format!("/v1/conversations/{conversation}/messages{query}");
     let response = app
         .post_bytes(&path, session["token"].as_str(), payload)
         .await;
@@ -167,4 +177,48 @@ async fn the_conversation_list_shows_the_epoch_the_server_knows() {
     assert_eq!(epoch().await, Value::Null, "no commit taken yet");
     assert_eq!(send(&app, &alice, &conv, b"commit", Some(4)).await.0, 201);
     assert_eq!(epoch().await, json!(5));
+}
+
+#[tokio::test]
+async fn a_message_from_an_epoch_a_commit_took_is_refused() {
+    let app = TestApp::spawn().await;
+    let alice = user(&app, "alice").await;
+    let bob = user(&app, "bob").await;
+    let conv = conversation(&app, alice["token"].as_str().unwrap(), &["bob"]).await;
+
+    let (status, _) = send_with(&app, &bob, &conv, b"before any commit", "?epoch=0").await;
+    assert_eq!(status, 201, "no commit took an epoch yet");
+    assert_eq!(send(&app, &alice, &conv, b"commit", Some(0)).await.0, 201);
+    let (status, _) = send_with(&app, &bob, &conv, b"too late", "?epoch=0").await;
+    assert_eq!(status, 409, "the commit took epoch 0");
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE payload = $1")
+        .bind(b"too late".as_slice())
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0, "a refused message is not stored");
+
+    // A message does not end its epoch, and is not sent back to its sender.
+    for text in [b"one".as_slice(), b"two"] {
+        let (status, id) = send_with(&app, &bob, &conv, text, "?epoch=1").await;
+        assert_eq!(status, 201);
+        assert_eq!(queued_for(&app, &id.unwrap()).await, vec![device(&alice)]);
+    }
+    assert_eq!(send(&app, &alice, &conv, b"next", Some(1)).await.0, 201);
+}
+
+#[tokio::test]
+async fn a_payload_is_a_commit_or_a_message_not_both() {
+    let app = TestApp::spawn().await;
+    let alice = user(&app, "alice").await;
+    let conv = conversation(&app, alice["token"].as_str().unwrap(), &[]).await;
+    for query in [
+        "?epoch=0&commit_epoch=0",
+        "?epoch=18446744073709551615",
+        "?commit_epoch=18446744073709551615",
+        "?epoch=-1",
+    ] {
+        let (status, _) = send_with(&app, &alice, &conv, b"x", query).await;
+        assert_eq!(status, 400, "{query}");
+    }
 }

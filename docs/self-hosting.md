@@ -253,8 +253,29 @@ Compose file, the server sees the Docker network's gateway, not
 shows (often inside `172.16.0.0/12`).
 
 The same proxy can also serve the web client's static files itself
-instead of `THRUM_WEB_DIR`; both work, because the client always talks
-to its own origin.
+instead of `THRUM_WEB_DIR`, because the client always talks to its own
+origin. The server then no longer adds the security headers to those files,
+so the proxy has to. They are required: without the policy, a script that
+got into the page could send keys and messages anywhere. In nginx:
+
+```nginx
+    # Beside the `location /` above, which becomes `location /v1/`.
+    location / {
+        root /srv/thrum-web;
+        try_files $uri /index.html;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header X-Frame-Options "DENY" always;
+        # nginx drops the server block's own headers in a location that adds
+        # any, so this one is repeated.
+        add_header Strict-Transport-Security "max-age=31536000" always;
+    }
+```
+
+Check it with `curl -sI https://chat.example.org/`, which must list all
+five headers. The policy can change between versions: compare it with this
+page when you upgrade.
 
 ### Post-quantum TLS
 

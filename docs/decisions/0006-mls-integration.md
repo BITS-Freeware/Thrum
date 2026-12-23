@@ -28,7 +28,7 @@ decision here is how Thrum uses it, not which library to use.
    ratchet-tree extension enabled, so joiners need only the Welcome, which the
    creator sends as an ordinary (opaque) conversation payload.
 5. **Payload envelope (client-side, inside the opaque relay payload).** The
-   relay payload is JSON: `{"v":1,"kind":"welcome"|"mls","data":<base64>}`.
+   relay payload is JSON: `{"kind":"welcome"|"mls","data":<base64>}`.
    *(Decision 0023 adds a second form for bytes too large for one message:
    `{"kind":…,"blob":{"id","size","sha256"}}`, the bytes in the blob store.)*
    `welcome` carries a TLS-serialized `Welcome`, `mls` a TLS-serialized MLS

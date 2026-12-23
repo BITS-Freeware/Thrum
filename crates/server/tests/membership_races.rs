@@ -35,11 +35,15 @@ async fn conversation(app: &TestApp, token: &str, members: &[&str]) -> String {
 }
 
 async fn invite(app: &TestApp, token: &str, conv: &str) -> String {
+    invite_for(app, token, conv, 10).await
+}
+
+async fn invite_for(app: &TestApp, token: &str, conv: &str, uses: u32) -> String {
     let response = app
         .client
         .post(app.url(&format!("/v1/conversations/{conv}/invites")))
         .bearer_auth(token)
-        .json(&json!({ "max_uses": 10 }))
+        .json(&json!({ "max_uses": uses }))
         .send()
         .await
         .unwrap();
@@ -227,5 +231,32 @@ async fn an_add_and_a_redemption_at_once_respect_blocks() {
             !(joined.contains(&"bob".to_string()) && joined.contains(&"carol".to_string())),
             "both joined: {a} {c}"
         );
+    }
+}
+
+/// Ten people redeem a one-use invite at the same moment. One gets in, and
+/// the others are told what they would be for a spent invite.
+#[tokio::test]
+async fn a_one_use_invite_admits_one_of_many_at_once() {
+    let app = TestApp::spawn().await;
+    let alice = user(&app, "alice").await;
+    let conv = conversation(&app, &alice, &[]).await;
+    let mut guests = Vec::new();
+    for number in 0..10 {
+        guests.push(user(&app, &format!("guest{number}")).await);
+    }
+    for round in 1..=3 {
+        let invite = invite_for(&app, &alice, &conv, 1).await;
+        let answers =
+            futures_util::future::join_all(guests.iter().map(|guest| redeem(&app, guest, &invite)))
+                .await;
+        // From the second round on, earlier winners redeem again: they are
+        // members already, which spends no use and answers 200.
+        let joined = members(&app, &conv).await.len() - 1;
+        assert_eq!(joined, round, "one more member per invite: {answers:?}");
+        let refused = answers.iter().filter(|status| **status == 404).count();
+        let let_in = answers.iter().filter(|status| **status == 200).count();
+        assert_eq!(refused + let_in, 10, "{answers:?}");
+        assert!((1..=round).contains(&let_in), "{answers:?}");
     }
 }

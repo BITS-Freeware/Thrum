@@ -222,6 +222,31 @@ export class Api {
   ): Promise<string | null> {
     const query = new URLSearchParams({ commit_epoch: String(epoch) });
     if (rejoined.length > 0) query.set("rejoined", rejoined.join(","));
+    return await this.sendOrdered(conversationId, payload, query);
+  }
+
+  /**
+   * Send an application message encrypted in `epoch`; returns its id, or
+   * null when a commit already took that epoch (decision 0024).
+   */
+  async sendInEpoch(
+    conversationId: string,
+    payload: Uint8Array,
+    epoch: number,
+  ): Promise<string | null> {
+    return await this.sendOrdered(
+      conversationId,
+      payload,
+      new URLSearchParams({ epoch: String(epoch) }),
+    );
+  }
+
+  /** Send a payload the server orders by epoch; null for `409 stale_epoch`. */
+  private async sendOrdered(
+    conversationId: string,
+    payload: Uint8Array,
+    query: URLSearchParams,
+  ): Promise<string | null> {
     const response = await this.call(
       "POST",
       `/v1/conversations/${encodeURIComponent(conversationId)}/messages?${query}`,

@@ -14,7 +14,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
+
+use crate::attachment::sha256_hex;
 
 /// The relay's default limit on one message payload, in bytes
 /// (`THRUM_MESSAGE_MAX_BYTES`). Clients carry MLS bytes in the envelope only
@@ -60,7 +61,7 @@ pub struct BlobRef {
 impl BlobRef {
     /// The reference for `bytes`.
     pub fn for_bytes(bytes: &[u8]) -> Self {
-        let sha256 = hex(&Sha256::digest(bytes));
+        let sha256 = sha256_hex(bytes);
         Self {
             id: sha256[..32].to_string(),
             size: bytes.len() as u64,
@@ -76,7 +77,7 @@ impl BlobRef {
 
     /// Whether `bytes` are the bytes this reference names.
     pub fn matches(&self, bytes: &[u8]) -> bool {
-        bytes.len() as u64 == self.size && hex(&Sha256::digest(bytes)) == self.sha256
+        bytes.len() as u64 == self.size && sha256_hex(bytes) == self.sha256
     }
 }
 
@@ -187,10 +188,6 @@ pub fn encode_envelope(envelope: &Envelope) -> Vec<u8> {
 /// Parse relay payload bytes into an envelope; `None` when malformed.
 pub fn decode_envelope(payload: &[u8]) -> Option<Envelope> {
     serde_json::from_slice(payload).ok()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What clients exchange inside MLS application messages. Everything here is

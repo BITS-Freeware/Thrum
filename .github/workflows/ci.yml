@@ -10,7 +10,7 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     services:
-      # The server test suite runs twice: against SQLite (default) and
+      # The server's and the CLI's tests run twice: against SQLite (default) and
       # against this PostgreSQL instance (THRUM_TEST_DB_URL below).
       postgres:
         image: postgres:17
@@ -39,7 +39,7 @@ jobs:
       - name: Tests
         run: cargo test
       - name: Tests against PostgreSQL
-        run: THRUM_TEST_DB_URL=postgres://thrum@localhost:5432/thrum_test cargo test -p thrum-server
+        run: THRUM_TEST_DB_URL=postgres://thrum@localhost:5432/thrum_test cargo test -p thrum-server -p thrum-cli
 
   deny:
     # Advisories, licenses, banned and duplicate crates, and sources, as
@@ -50,6 +50,14 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+
+  container:
+    # The image and the Compose file, held to docs/self-hosting.md.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, start, and check the container
+        run: ./scripts/test-container.sh
 
   web:
     runs-on: ubuntu-latest
@@ -66,6 +74,8 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Build the wasm package
         run: ./scripts/build-wasm.sh
+      - name: Fuzz the parsers as WebAssembly
+        run: ./scripts/test-wasm.sh
       - name: Install web dependencies
         run: npm ci
         working-directory: web

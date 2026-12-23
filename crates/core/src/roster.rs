@@ -44,6 +44,10 @@ pub fn departed_members(
         .collect()
 }
 
+/// The most devices one commit may say it welcomes back. A client with more
+/// open requests than this to answer leaves the rest for its next sync.
+pub const MAX_REJOINED: usize = 64;
+
 /// Identities of `username`'s devices to replace with a fresh leaf: in the
 /// group, still active, and listed by the server as having asked to be
 /// welcomed again (decision 0020). Only devices already in the group are

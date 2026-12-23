@@ -26,22 +26,26 @@ is withdrawn, the entry stays with the reason.
 
 - **Source**: README.md:9; docs/self-hosting.md:3-4 and 200-203;
   docs/threat-model.md:23-25; decision 0002; decision 0006 (Consequences).
-- **Checked by**: Partial. `thrum-cli` e2e tests
+- **Checked by**: `thrum-cli` e2e tests
   `two_cli_clients_exchange_encrypted_messages`,
   `added_member_cannot_read_earlier_messages`,
   `group_names_and_invite_links_flow` and
-  `edits_deletes_and_read_receipts_flow` search the server's SQLite
-  database for the plaintext they sent. At `v0.2.0` this search read only
+  `edits_deletes_and_read_receipts_flow`, on both databases, search for the
+  plaintext they sent in every request the server was sent and in every
+  value of its database, with the base64 inside each envelope decoded
+  (`Server::assert_never_had` in `crates/cli/tests/support`).
+  `the_scan_finds_text_a_client_failed_to_encrypt` checks that the search
+  sees text sent without encryption, and `thrum-server`
+  `secrets::the_log_holds_nothing_clients_sent` covers the log. Blobs are
+  covered by P3. The search has been wrong twice. At `v0.2.0` this search read only
   the main database file. The server runs SQLite in WAL mode, and while the
   test runs that file holds only its 4 KiB header page; every row is in the
   `-wal` file. A probe in `two_cli_clients_exchange_encrypted_messages`
   confirmed that the main file contained neither the username `alice` nor
   the conversation id, so the search would have passed whatever the server
-  stored. The search now reads the main file and the write-ahead log, and
-  fails unless it finds a value the server is known to store
-  (`Server::stored_bytes` in `crates/cli/tests/support`). It passes. It
-  still does not cover PostgreSQL, the server's log output, or the blob
-  directory (blobs are covered by P3).
+  stored. After that it read the log too, but a message is deleted once
+  every device has it, and its MLS bytes are base64 in the envelope, so a
+  client that sent text in the clear could still have passed.
 - **Could break under**: a client bug that sends an application message
   outside MLS; a new payload kind added to the envelope without
   encryption; debug logging of request bodies; a crash or restart between
@@ -50,10 +54,9 @@ is withdrawn, the entry stays with the reason.
 ### P2. Edits, deletions, replies and read receipts are inside MLS
 
 - **Source**: decision 0007 choice 4; docs/self-hosting.md:202-203.
-- **Checked by**: Partial. `edits_deletes_and_read_receipts_flow` searches
-  for edited and reply text in the server database (the same scan as P1).
-  Nothing checks that a read receipt or a delete leaves no plaintext
-  marker.
+- **Checked by**: `thrum-cli` e2e `edits_deletes_and_read_receipts_flow`
+  searches for the edited and reply text, and for the field names that
+  mark an edit, a delete, a reply or a read receipt (the same scan as P1).
 - **Could break under**: the same faults as P1.
 
 ### P3. The server never holds attachment plaintext
@@ -73,10 +76,11 @@ is withdrawn, the entry stays with the reason.
   ("received attachments are saved verbatim after the sha-256 check").
 - **Checked by**: `thrum-core` `attachment::tests::wrong_key_fails`,
   `wrong_blob_id_fails`, `tampered_bytes_fail`,
-  `truncated_ciphertext_fails`. The CLI's SHA-256 check after decryption is
-  exercised only on the success path in `attachments_flow_end_to_end`. Gap:
-  the web client's check (`web/src/session.ts`) has no test, and no test
-  feeds either client a blob whose SHA-256 does not match.
+  `truncated_ciphertext_fails`, and
+  `a_file_opens_only_as_its_sender_declared_it` (the size and SHA-256 check
+  that both clients use); the web
+  e2e test "an attachment that is not what its sender declared is not
+  saved".
 - **Could break under**: a server that serves different bytes for an id;
   a sender that lies about the SHA-256 or size; truncated downloads.
 
@@ -104,11 +108,12 @@ is withdrawn, the entry stays with the reason.
 ### P7. No member can forge a message from another member
 
 - **Source**: docs/threat-model.md:101-103 ("exercised by M3 tests").
-- **Checked by**: Partial. `thrum-cli` `membership::a_relabeled_message_is_dropped`
+- **Checked by**: `thrum-cli` `membership::a_relabeled_message_is_dropped`
   has the relay label one member's ciphertext as another's and checks that
-  the receiver drops it and keeps the original message. Gap: no test builds
-  a message claiming another member's leaf; that rests on OpenMLS, and the
-  threat model now says so.
+  the receiver drops it and keeps the original message; `thrum-core`
+  `mls::tests::a_message_written_from_another_members_leaf_is_ignored` has a
+  member encrypt a message from another member's leaf, which every member
+  has the keys for, and checks that the signature alone stops it.
 - **Could break under**: a client that shows a sender name taken from the
   decrypted payload instead of the MLS sender leaf; edit or delete
   applied by matching a username in the payload.
@@ -117,8 +122,8 @@ is withdrawn, the entry stays with the reason.
 
 - **Source**: decision 0007 choice 4.
 - **Checked by**: `thrum-cli` `store::tests::edits_and_deletes_only_by_the_sender`;
-  `read_receipts_ignore_the_reader_and_deduplicate`. Gap: the web client's
-  store has no equivalent test.
+  `read_receipts_ignore_the_reader_and_deduplicate`; the web e2e test "a
+  member cannot edit or delete another member's message".
 - **Could break under**: the sender identity taken from the payload rather
   than MLS (see P7); username case differences.
 
@@ -127,8 +132,9 @@ is withdrawn, the entry stays with the reason.
 - **Source**: docs/threat-model.md:63-68 and 106-110; decision 0011.
 - **Checked by**: `thrum-core` fuzz tests
   `fuzz_mls_process_incoming_never_panics_and_state_survives` and
-  `fuzz_mls_welcome_and_key_package_never_panic`; the libFuzzer target
-  `mls_process`.
+  `fuzz_mls_welcome_and_key_package_never_panic`, which CI also runs as
+  WebAssembly, where a panic cannot be caught (`scripts/test-wasm.sh`); the
+  libFuzzer target `mls_process`.
 - **Could break under**: a panic in a step after parsing (decision 0011
   leaves those loud by design); a new OpenMLS version that moves where it
   asserts; a well-formed but semantically hostile commit.
@@ -137,6 +143,7 @@ is withdrawn, the entry stays with the reason.
 
 - **Source**: decision 0006 choices 1-2.
 - **Checked by**: `thrum-core` `mls::tests::identity_split`,
+  `a_device_and_a_group_give_the_names_they_were_made_with`,
   `roundtrip_between_two_members`; `thrum-cli` e2e
   `a_second_device_joins_existing_conversations`; `thrum-cli`
   `rejoin::a_device_that_refuses_a_late_welcome_is_welcomed_again` and
@@ -157,8 +164,8 @@ is withdrawn, the entry stays with the reason.
   `a_trusted_device_is_added_on_a_later_sync`,
   `a_replacement_device_stays_pending_after_the_leaf_is_gone`;
   `thrum-cli` `device_security::tests::a_new_device_is_not_added_until_it_is_trusted`.
-  Gap: the web client's path through the shared planner has no test of its
-  own.
+  The web e2e test "a new device of an account waits for approval, and then
+  shares its messages" covers the web client.
 - **Could break under**: a server that lists a device at the account's
   first sight (documented limitation); a client that loses its record of
   which accounts it has seen; two members syncing at once.
@@ -186,9 +193,9 @@ is withdrawn, the entry stays with the reason.
 
 - **Source**: docs/threat-model.md:31-35 ("enforced in the add flow of both
   clients").
-- **Checked by**: Partial. `thrum-cli` `chat::tests::a_mismatched_key_package_is_rejected`
-  covers the CLI. The web client's check (`web/src/session.ts`) has no
-  test.
+- **Checked by**: `thrum-cli` `chat::tests::a_mismatched_key_package_is_rejected`;
+  the web e2e test "a key package of another device than the one asked for
+  is not added".
 - **Could break under**: a server that serves another device's package; an
   identity that differs only in letter case.
 
@@ -221,10 +228,11 @@ is withdrawn, the entry stays with the reason.
 
 - **Source**: docs/threat-model.md:51-52 ("unknown-name logins burn time on
   a dummy hash").
-- **Checked by**: Partial. `accounts::tests::dummy_hash_is_a_real_argon2id_string`
-  checks that the dummy hash is valid. Nothing measures that both paths
-  take similar time, or that the per-account limit and backoff do not
-  reveal which names exist.
+- **Checked by**: `accounts::tests::dummy_hash_is_a_real_argon2id_string`
+  checks that the dummy hash is valid;
+  `secrets::an_unknown_name_takes_as_long_as_a_wrong_password` measures both,
+  and `a_failed_login_does_not_tell_whether_the_account_exists` compares the
+  answers through the per-account limit and backoff.
 - **Could break under**: early returns before hashing; different error
   bodies or status codes for the two cases; the per-account backoff
   applied only to existing accounts.
@@ -257,11 +265,11 @@ is withdrawn, the entry stays with the reason.
 
 - **Source**: decision 0006 (the server "enforces fan-out"); implied by
   docs/self-hosting.md:200-201.
-- **Checked by**: Partial. `thrum-server`
-  `conversations::sending_requires_membership_and_a_real_conversation`.
-  Gap: no test walks every route as a second account to check that it
-  cannot read, list, rename, invite to, or remove from a conversation it is
-  not in, or fetch another account's export, devices or key-package count.
+- **Checked by**: `thrum-server`
+  `conversations::sending_requires_membership_and_a_real_conversation`; the
+  `authorization` tests, which walk every route without a session, as an
+  account that is not in the conversation, and as a member who was removed,
+  and fail when a route is added that they do not list.
 - **Could break under**: a route added without the membership check;
   a member removed while their WebSocket is open; catch-up delivery after
   removal.
@@ -282,8 +290,8 @@ is withdrawn, the entry stays with the reason.
 - **Source**: decision 0007 choice 2; docs/self-hosting.md:114-116;
   CHANGELOG.md (0.2.0, Added).
 - **Checked by**: `thrum-server` `groups::invite_roundtrip`,
-  `invites_expire_and_honor_a_use_limit`. Gap: concurrent redemptions of a
-  one-use invite are not tested.
+  `invites_expire_and_honor_a_use_limit`;
+  `membership_races::a_one_use_invite_admits_one_of_many_at_once`.
 - **Could break under**: two redemptions at the same moment; clock
   changes.
 
@@ -293,9 +301,10 @@ is withdrawn, the entry stays with the reason.
 - **Checked by**: `thrum-server` `groups::blocks_prevent_new_shared_conversations`
   covers creating a conversation from either side of a block, and the
   blocked user redeeming the blocker's invite; `thrum-cli` e2e
-  `blocking_stops_new_shared_conversations`. Gap: the blocker redeeming the
-  blocked user's invite, and adding a blocked user to an existing
-  conversation, are not tested.
+  `blocking_stops_new_shared_conversations`. `thrum-server`
+  `groups::a_block_holds_in_both_directions_for_invites_and_adds` covers the
+  blocker redeeming the blocked user's invite, and an admin adding either of
+  them beside the other; `membership_races` covers the same at once.
 
 ### P24. A conversation never exceeds the member cap
 
@@ -321,7 +330,10 @@ is withdrawn, the entry stays with the reason.
 - **Source**: CHANGELOG.md (0.1.0: "an offline queue that replays
   undelivered messages, and delivery acknowledgements");
   docs/threat-model.md:28-30.
-- **Checked by**: Partial. `thrum-server` `ws::live_delivery_and_ack_stop_queueing`,
+- **Checked by**: Partial. `thrum-server`
+  `restart::a_crash_loses_no_message_and_repeats_only_what_was_not_acknowledged`
+  (the server is killed between send and acknowledgement),
+  `ws::live_delivery_and_ack_stop_queueing`,
   `catch_up_replays_undelivered_messages`,
   `sender_is_not_delivered_own_message`,
   `the_queue_ends_with_a_caught_up_marker`; `thrum-cli`
@@ -335,10 +347,25 @@ is withdrawn, the entry stays with the reason.
   0019); `thrum-core`
   `a_message_from_a_later_epoch_waits_for_the_commit_before_it`;
   `thrum-server` `commit_order::*` (one commit per epoch, decision 0018).
-  Gap: no test in this repository drops, duplicates or reorders frames on
-  the wire, or restarts the server between send and ack.
+  `mls::tests::a_duplicate_is_ignored_and_the_next_message_reads` and the web
+  e2e test "a message delivered twice shows once, and its sender's next one
+  arrives" cover a second copy. Gap: no test in this repository drops
+  frames on the wire.
 - **Could break under**: a crash between storing and fan-out; an ack for a
   message the device never processed; reconnect during catch-up.
+
+### P41. A message is taken only in the group's current epoch
+
+- **Source**: decision 0024.
+- **Checked by**: `thrum-server`
+  `commit_order::a_message_from_an_epoch_a_commit_took_is_refused`, on both
+  databases; `thrum-cli`
+  `send_epoch::a_member_added_back_does_not_send_into_the_group_it_was_removed_from`
+  and `a_message_overtaken_by_a_commit_is_encrypted_again`; the web e2e
+  tests of the same two cases.
+- **Could break under**: a client that leaves the epoch out; a server
+  restored from an old backup, whose epoch is behind its members' groups; a
+  group that changes faster than a device can catch up.
 
 ### P27. Undelivered messages are deleted after seven days, and delivered messages are not kept
 
@@ -353,23 +380,29 @@ is withdrawn, the entry stays with the reason.
 ### P28. Clients drop MLS messages they cannot process instead of failing
 
 - **Source**: decision 0006 choice 8.
-- **Checked by**: Partial, through the fuzz tests in P9. Gap: no test
-  delivers a valid message from an old epoch or a duplicate.
+- **Checked by**: the fuzz tests in P9; `thrum-core` `mls::tests`
+  `a_duplicate_is_ignored_and_the_next_message_reads`,
+  `a_message_reads_for_ten_epochs_after_its_own`, and
+  `a_commit_that_is_not_encrypted_is_ignored`; the web e2e tests of messages
+  that can never be read and of one delivered twice.
 
 ## Storage and operations
 
 ### P29. SQLite and PostgreSQL behave the same
 
 - **Source**: README.md:11; docs/self-hosting.md:135; decision 0009.
-- **Checked by**: the whole `thrum-server` suite runs on both in CI. Gap:
-  the CLI e2e tests run only on SQLite.
+- **Checked by**: the whole `thrum-server` and `thrum-cli` suites run on
+  both in CI.
 - **Could break under**: ordering ties; case-insensitive usernames;
   transaction isolation differences under concurrency.
 
 ### P30. Migrations run automatically, are forward-only, and upgrade earlier databases
 
 - **Source**: docs/self-hosting.md:193-194; decision 0009 (Consequences).
-- **Checked by**: Gap. No test opens a 0.1.0 database with 0.2.0.
+- **Checked by**: `thrum-server` `upgrade` opens databases that the 0.1.0
+  and 0.2.2 releases' own server and CLI made, on SQLite and PostgreSQL, and
+  checks that sessions, passwords, queued messages, blocks, invites and
+  retired names carry over. Clients start over with fresh state (P39).
 - **Could break under**: an interrupted migration; a migration that rewrites
   data.
 
@@ -419,19 +452,24 @@ is withdrawn, the entry stays with the reason.
   Security).
 - **Checked by**: `thrum-server`
   `startup::the_image_default_bind_gets_a_note_and_a_chosen_one_a_warning`.
-  Gap: nothing checks the default bind address itself.
+  `startup::the_default_bind_is_loopback` checks the address itself.
 
 ### P35. The container runs as an unprivileged user and Compose publishes on loopback only
 
 - **Source**: docs/self-hosting.md:24-34.
-- **Checked by**: Gap. Not tested in CI.
+- **Checked by**: `scripts/test-container.sh`, a CI job. It starts the image
+  with the Compose file and checks the server's user, its capabilities, the
+  read-only root, that no program is setuid, that the port answers on
+  loopback only, and that data survives the container, on both databases.
 
 ### P36. The web client and API send a strict Content-Security-Policy and framing, sniffing and referrer protection
 
 - **Source**: docs/self-hosting.md:118-120; CHANGELOG.md (0.2.0, Security).
 - **Checked by**: `thrum-server` `health::healthz_answers_ok` checks the API
-  response headers. Gap: no test checks the headers on the static files, or
-  runs the web client in a browser and treats a CSP violation as a failure.
+  response headers, and `startup::the_web_client_is_served_with_the_security_headers`
+  those of the static files; the web e2e test "the built client works under
+  the server's security policy" runs the built client in a browser, where a
+  violation is a failure.
 
 ### P37. The web client offers its source
 

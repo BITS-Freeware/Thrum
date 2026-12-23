@@ -589,12 +589,28 @@ impl DeviceCrypto {
     /// only after the confirmation, so that nobody joins a group state the
     /// server did not take. A pending commit from an earlier attempt is
     /// dropped first.
+    ///
+    /// `rejoins` are the device ids with an open request to be welcomed
+    /// again. An added device may be one of them: it dropped a group the
+    /// others had already removed it from. The commit answers its request,
+    /// so the next member to sync does not replace the leaf it just got.
     pub fn stage_add_members(
         &self,
         conversation_id: &str,
         key_packages: &[Vec<u8>],
+        rejoins: &[String],
     ) -> Result<PendingCommit, MlsError> {
         let packages = self.validated_packages(key_packages)?;
+        let rejoined = packages
+            .iter()
+            .filter_map(|package| {
+                let leaf = package.leaf_node();
+                let identity = leaf_of(leaf.credential(), leaf.signature_key().as_slice()).identity;
+                split_identity(&identity).map(|(_, device_id)| device_id.to_string())
+            })
+            .filter(|device_id| rejoins.contains(device_id))
+            .take(crate::roster::MAX_REJOINED)
+            .collect();
         let mut group = self.group_mut(conversation_id)?;
         group
             .clear_pending_commit(self.provider.storage())
@@ -615,7 +631,7 @@ impl DeviceCrypto {
             epoch,
             commit: commit.tls_serialize_detached().map_err(other)?,
             welcome,
-            rejoined: Vec::new(),
+            rejoined,
         };
         self.store_pending(conversation_id, Some(&pending))?;
         Ok(pending)
@@ -1333,6 +1349,7 @@ mod tests {
         let (earlier, conversation) = setup_two(&alice, &bob);
         let conversation = String::from_utf8(conversation).unwrap();
         let roster = roster_of(&[&alice, &bob, &carol]);
+        let earlier = alice.encrypt(&conversation, &earlier).expect("encrypt");
 
         // Carol joins after the earlier message was encrypted.
         let before = alice.group_epoch(&conversation).expect("epoch");
@@ -1363,10 +1380,263 @@ mod tests {
         ));
 
         // Even with the earlier ciphertext in hand, carol cannot read it.
+        // Bob, who was there, can.
         assert!(matches!(
             carol.process_incoming(&conversation, &earlier, &roster),
-            Ok(Incoming::Ignored) | Err(_)
+            Ok(Incoming::Ignored)
         ));
+        assert!(matches!(
+            bob.process_incoming(&conversation, &earlier, &roster),
+            Ok(Incoming::Application { payload, .. }) if payload == b"earlier message"
+        ));
+    }
+
+    #[test]
+    fn a_device_and_a_group_give_the_names_they_were_made_with() {
+        let alice = device("alice", 1);
+        let bob = device("bob", 2);
+        assert_eq!(alice.identity(), "alice#device-1");
+        assert_eq!(alice.username(), "alice");
+        assert_eq!(bob.identity(), "bob#device-2");
+        assert_eq!(bob.username(), "bob");
+        setup_two(&alice, &bob);
+        for member in [&alice, &bob] {
+            assert_eq!(
+                member.group_members("conv-1").unwrap(),
+                ["alice#device-1", "bob#device-2"]
+            );
+        }
+    }
+
+    /// The relay may deliver a message twice. The second copy is dropped,
+    /// and the group reads on.
+    #[test]
+    fn a_duplicate_is_ignored_and_the_next_message_reads() {
+        let alice = device("alice", 1);
+        let bob = device("bob", 1);
+        setup_two(&alice, &bob);
+        let roster = roster_of(&[&alice, &bob]);
+        for text in ["one", "two"] {
+            let wire = alice.encrypt("conv-1", text.as_bytes()).unwrap();
+            assert!(matches!(
+                bob.process_incoming("conv-1", &wire, &roster),
+                Ok(Incoming::Application { payload, .. }) if payload == text.as_bytes()
+            ));
+            assert_eq!(
+                bob.process_incoming("conv-1", &wire, &roster).unwrap(),
+                Incoming::Ignored
+            );
+        }
+    }
+
+    /// A message from the last ten epochs still reads and an older one is
+    /// dropped, for the member who made the group and for one who joined.
+    #[test]
+    fn a_message_reads_for_ten_epochs_after_its_own() {
+        let alice = device("alice", 1);
+        let bob = device("bob", 1);
+        setup_two(&alice, &bob);
+        let extra: Vec<DeviceCrypto> = (2..=12).map(|n| device("alice", n)).collect();
+        let mut listed = vec![&alice, &bob];
+        listed.extend(&extra);
+        let roster = roster_of(&listed);
+
+        // Two messages each way in the first epoch, then eleven commits. One
+        // of the two is read after ten and the other after all of them.
+        let from_alice = ["late", "too late"].map(|t| alice.encrypt("conv-1", t.as_bytes()));
+        let from_bob = ["late", "too late"].map(|t| bob.encrypt("conv-1", t.as_bytes()));
+        for (count, joining) in extra.iter().enumerate() {
+            if count == MAX_PAST_EPOCHS {
+                for (reader, wire) in [(&bob, &from_alice[0]), (&alice, &from_bob[0])] {
+                    let wire = wire.as_ref().unwrap();
+                    assert!(matches!(
+                        reader.process_incoming("conv-1", wire, &roster),
+                        Ok(Incoming::Application { payload, .. }) if payload == b"late"
+                    ));
+                }
+            }
+            let (commit, _) = alice
+                .add_members("conv-1", &[joining.new_key_package().unwrap()])
+                .unwrap();
+            assert_eq!(
+                bob.process_incoming("conv-1", &commit, &roster).unwrap(),
+                Incoming::Commit
+            );
+        }
+        for (reader, wire) in [(&bob, &from_alice[1]), (&alice, &from_bob[1])] {
+            let wire = wire.as_ref().unwrap();
+            assert_eq!(
+                reader.process_incoming("conv-1", wire, &roster).unwrap(),
+                Incoming::Ignored
+            );
+        }
+    }
+
+    /// Make a device's group take `leaf` for its own, in the group's record
+    /// and in the tree its message keys come from.
+    fn speak_from(device: &DeviceCrypto, conversation_id: &str, leaf: LeafNodeIndex) {
+        fn in_storage<S: openmls::storage::StorageProvider>(
+            storage: &S,
+            group: &GroupId,
+            leaf: LeafNodeIndex,
+        ) {
+            storage.write_own_leaf_index(group, &leaf).unwrap();
+        }
+        fn in_keys(value: &mut serde_json::Value, leaf: LeafNodeIndex) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    for (name, field) in fields {
+                        if name == "own_index" {
+                            *field = serde_json::to_value(leaf).unwrap();
+                        } else {
+                            in_keys(field, leaf);
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter_mut().for_each(|item| in_keys(item, leaf));
+                }
+                _ => {}
+            }
+        }
+        let group = GroupId::from_slice(conversation_id.as_bytes());
+        in_storage(device.provider.storage(), &group, leaf);
+        for stored in device
+            .provider
+            .storage()
+            .values
+            .write()
+            .unwrap()
+            .values_mut()
+        {
+            if let Ok(mut value) = serde_json::from_slice(stored) {
+                in_keys(&mut value, leaf);
+                *stored = serde_json::to_vec(&value).unwrap();
+            }
+        }
+    }
+
+    /// Any member holds the keys to encrypt as any other member's leaf, so
+    /// only the signature inside says who wrote a message. Bob writes from
+    /// alice's leaf, and carol does not take it.
+    #[test]
+    fn a_message_written_from_another_members_leaf_is_ignored() {
+        let alice = device("alice", 1);
+        let bob = device("bob", 1);
+        let carol = device("carol", 1);
+        setup_two(&alice, &bob);
+        let roster = roster_of(&[&alice, &bob, &carol]);
+        let (commit, welcome) = alice
+            .add_members("conv-1", &[carol.new_key_package().unwrap()])
+            .unwrap();
+        bob.process_incoming("conv-1", &commit, &roster).unwrap();
+        carol
+            .process_welcome("conv-1", &welcome.unwrap(), &roster)
+            .unwrap();
+
+        let snapshot = bob.snapshot();
+        let group = bob.group_mut("conv-1").unwrap();
+        let alices_leaf = group
+            .members()
+            .find(|member| member_identity(&member.credential).unwrap() == alice.identity())
+            .unwrap()
+            .index;
+        assert_ne!(alices_leaf, group.own_leaf_index());
+        speak_from(&bob, "conv-1", alices_leaf);
+        let write = |signer: &SignatureKeyPair| {
+            let mut group = bob.group_mut("conv-1").unwrap();
+            group
+                .create_message(&bob.provider, signer, b"signed, alice")
+                .unwrap()
+                .tls_serialize_detached()
+                .unwrap()
+        };
+        assert_eq!(
+            carol
+                .process_incoming("conv-1", &write(&bob.signer), &roster)
+                .unwrap(),
+            Incoming::Ignored
+        );
+        // The forgery lacked nothing else: with alice's key it is taken.
+        assert_eq!(
+            carol
+                .process_incoming("conv-1", &write(&alice.signer), &roster)
+                .unwrap(),
+            Incoming::Application {
+                sender: "alice#device-1".into(),
+                payload: b"signed, alice".to_vec()
+            }
+        );
+
+        // What bob writes from his own leaf arrives as his.
+        bob.restore(snapshot);
+        let honest = bob.encrypt("conv-1", b"signed, bob").unwrap();
+        assert_eq!(
+            carol.process_incoming("conv-1", &honest, &roster).unwrap(),
+            Incoming::Application {
+                sender: "bob#device-1".into(),
+                payload: b"signed, bob".to_vec()
+            }
+        );
+    }
+
+    /// Commits travel encrypted, and one that does not is ignored: both the
+    /// creator's configuration and a joiner's say so.
+    #[test]
+    fn a_commit_that_is_not_encrypted_is_ignored() {
+        let alice = device("alice", 1);
+        let bob = device("bob", 1);
+        setup_two(&alice, &bob);
+        let roster = roster_of(&[&alice, &bob]);
+        for (sender, reader) in [(&alice, &bob), (&bob, &alice)] {
+            let before = reader.group_epoch("conv-1").unwrap();
+            let snapshot = sender.snapshot();
+            let mut group = sender.group_mut("conv-1").unwrap();
+            let in_the_clear = MlsGroupJoinConfig::builder()
+                .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+                .use_ratchet_tree_extension(true)
+                .build();
+            group
+                .set_configuration(sender.provider.storage(), &in_the_clear)
+                .unwrap();
+            let (commit, _, _) = group
+                .self_update(
+                    &sender.provider,
+                    &sender.signer,
+                    LeafNodeParameters::default(),
+                )
+                .unwrap()
+                .into_contents();
+            assert!(matches!(commit.body(), MlsMessageBodyOut::PublicMessage(_)));
+            let commit = commit.tls_serialize_detached().unwrap();
+            assert_eq!(
+                reader.process_incoming("conv-1", &commit, &roster).unwrap(),
+                Incoming::Ignored
+            );
+            assert_eq!(reader.group_epoch("conv-1").unwrap(), before);
+            sender.restore(snapshot);
+
+            // The same commit made the usual way is taken.
+            let mut group = sender.group_mut("conv-1").unwrap();
+            let (commit, _, _) = group
+                .self_update(
+                    &sender.provider,
+                    &sender.signer,
+                    LeafNodeParameters::default(),
+                )
+                .unwrap()
+                .into_contents();
+            assert!(matches!(
+                commit.body(),
+                MlsMessageBodyOut::PrivateMessage(_)
+            ));
+            let commit = commit.tls_serialize_detached().unwrap();
+            assert_eq!(
+                reader.process_incoming("conv-1", &commit, &roster).unwrap(),
+                Incoming::Commit
+            );
+            group.merge_pending_commit(&sender.provider).unwrap();
+        }
     }
 
     #[test]
@@ -1380,7 +1650,7 @@ mod tests {
         let before = alice.group_epoch(&conversation).unwrap();
 
         let pending = alice
-            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()])
+            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()], &[])
             .expect("stage");
         assert_eq!(pending.epoch, before);
         assert_eq!(
@@ -1462,7 +1732,7 @@ mod tests {
         let (_, conversation) = setup_two(&alice, &bob);
         let conversation = String::from_utf8(conversation).unwrap();
         let pending = alice
-            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()])
+            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()], &[])
             .expect("stage");
         let welcome = pending.welcome.expect("welcome");
         // bob left the server's roster before carol read her welcome.
@@ -1485,7 +1755,7 @@ mod tests {
 
         // alice adds carol and then speaks in the new epoch.
         let pending = alice
-            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()])
+            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()], &[])
             .expect("stage");
         alice
             .process_incoming(&conversation, &pending.commit, &roster)
@@ -1523,10 +1793,10 @@ mod tests {
 
         // Both commit in the same epoch; the server takes bob's.
         let mine = alice
-            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()])
+            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()], &[])
             .unwrap();
         let theirs = bob
-            .stage_add_members(&conversation, &[dee.new_key_package().unwrap()])
+            .stage_add_members(&conversation, &[dee.new_key_package().unwrap()], &[])
             .unwrap();
         assert_eq!(mine.epoch, theirs.epoch);
         bob.confirm_commit(&conversation).unwrap();
@@ -1554,7 +1824,7 @@ mod tests {
 
         // Discarding works too, and leaves the epoch alone.
         let again = alice
-            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()])
+            .stage_add_members(&conversation, &[carol.new_key_package().unwrap()], &[])
             .unwrap();
         assert_eq!(again.epoch, before + 1);
         alice.discard_commit(&conversation).unwrap();

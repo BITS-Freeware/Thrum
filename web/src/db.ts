@@ -11,6 +11,9 @@ import type { Session } from "./api";
 const DB_NAME = "thrum";
 const DB_VERSION = 2;
 
+/** Starts the id of a note this client wrote itself, such as who joined. */
+export const LOCAL_NOTE = "local-";
+
 export interface StoredMessage {
   conversationId: string;
   messageId: string;

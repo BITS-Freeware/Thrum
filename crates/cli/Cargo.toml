@@ -23,13 +23,13 @@ reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 url.workspace = true
 webpki-roots = "1"
 
 [dev-dependencies]
+axum.workspace = true
 # A throwaway certificate for the TLS handshake test, made at test time.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "aws_lc_rs"] }
 thrum-server.workspace = true
