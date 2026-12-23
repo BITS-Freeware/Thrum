@@ -8,8 +8,7 @@ use std::sync::Mutex;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rand::RngCore;
-use sha2::{Digest, Sha256};
-use thrum_core::attachment::{FileKey, KEY_LEN, NONCE_LEN};
+use thrum_core::attachment::{FileKey, KEY_LEN, NONCE_LEN, sha256_hex};
 use thrum_core::envelope::{
     AppMessage, Envelope, Kind, MESSAGE_MAX_BYTES, Outgoing, decode_envelope,
 };
@@ -1147,13 +1146,14 @@ impl Chat {
             .fetch_blob(&self.session.token, &meta.blob_id)
             .await?
             .ok_or_else(|| "the attachment has expired on the server".to_string())?;
-        let plaintext = thrum_core::attachment::decrypt_file(&key, &meta.blob_id, &ciphertext)
-            .ok_or_else(|| {
-                "the attachment did not decrypt; key and blob do not match".to_string()
-            })?;
-        if sha256_hex(&plaintext) != meta.sha256 {
-            return Err("the attachment failed its checksum; not saving".to_string());
-        }
+        let plaintext = thrum_core::attachment::open_file(
+            &key,
+            &meta.blob_id,
+            &ciphertext,
+            meta.size,
+            &meta.sha256,
+        )
+        .map_err(|error| error.to_string())?;
         match out {
             Some(out) => {
                 if let Some(parent) = out.parent()
@@ -1615,16 +1615,6 @@ fn encode_b64(bytes: &[u8]) -> String {
 
 fn decode_b64(text: &str) -> Result<Vec<u8>, base64::DecodeError> {
     BASE64.decode(text)
-}
-
-/// SHA-256 of some bytes, hex encoded; attachments carry this so receivers
-/// can check what they decrypt against what was sent.
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
 }
 
 /// A fresh 128-bit blob id, hex encoded. Chosen before encryption because

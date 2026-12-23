@@ -66,6 +66,8 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Build the wasm package
         run: ./scripts/build-wasm.sh
+      - name: Fuzz the parsers as WebAssembly
+        run: ./scripts/test-wasm.sh
       - name: Install web dependencies
         run: npm ci
         working-directory: web

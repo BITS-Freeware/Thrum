@@ -9,7 +9,7 @@ use js_sys::Uint8Array;
 use serde::Serialize;
 use serde_wasm_bindgen::to_value;
 use thrum_core as core;
-use thrum_core::attachment::{FileKey, decrypt_file, encrypt_file};
+use thrum_core::attachment::{FileKey, encrypt_file, open_file};
 use thrum_core::envelope::AppMessage;
 use thrum_core::membership::ServerRoster;
 use thrum_core::mls::{DeviceCrypto, Incoming};
@@ -512,18 +512,27 @@ pub fn encrypt_file_js(
     Ok(array(&encrypt_file(&key, blob_id, &bytes(plaintext))))
 }
 
-/// Decrypt a fetched blob; throws when the key, id or bytes do not match.
-#[wasm_bindgen(js_name = decryptFile)]
-pub fn decrypt_file_js(
+/// Decrypt a fetched blob; throws when the key, id or bytes do not match,
+/// or the file is not `size` bytes with the SHA-256 its sender declared.
+#[wasm_bindgen(js_name = openFile)]
+pub fn open_file_js(
     key_base64: &str,
     nonce_base64: &str,
     blob_id: &str,
     ciphertext: Uint8Array,
+    size: f64,
+    sha256: &str,
 ) -> Result<Uint8Array, JsValue> {
     let key = parse_file_key(key_base64, nonce_base64)?;
-    decrypt_file(&key, blob_id, &bytes(ciphertext))
+    // A size that is not a whole number in range matches no file.
+    let size = if size.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&size) {
+        size as u64
+    } else {
+        u64::MAX
+    };
+    open_file(&key, blob_id, &bytes(ciphertext), size, sha256)
         .map(|plaintext| array(&plaintext))
-        .ok_or_else(|| JsValue::from_str("attachment decryption failed"))
+        .map_err(|error| js_sys::Error::new(&error.to_string()).into())
 }
 
 /// Parse base64 key and nonce strings into a [`FileKey`].

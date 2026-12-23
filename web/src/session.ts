@@ -10,7 +10,6 @@ import {
   decodeEnvelope,
   decodePayload,
   decodeServerFrame,
-  decryptFile,
   departed_members,
   deviceFromJson,
   encodeAppMessage,
@@ -19,6 +18,7 @@ import {
   newFileKey,
   new_device,
   max_rejoined,
+  openFile,
   plan_rejoins,
   plan_roster,
   prepareEnvelope,
@@ -843,7 +843,8 @@ export class CryptoSession {
 
   /**
    * Fetch, decrypt, checksum-verify and return the attachment of a stored
-   * message. Throws when the blob is gone or the checksum fails.
+   * message. Throws when the blob is gone, or is not the file its sender
+   * declared.
    */
   async fetchAttachment(messageId: string): Promise<{ meta: StoredAttachment; bytes: Uint8Array }> {
     const conversation = await loadConversations();
@@ -856,11 +857,14 @@ export class CryptoSession {
     if (!isBlobId(meta.blobId)) throw new Error("the attachment has an invalid id");
     const ciphertext = await this.api.fetchBlob(meta.blobId);
     if (!ciphertext) throw new Error("the attachment has expired on the server");
-    const plaintext = decryptFile(meta.keyB64, meta.nonceB64, meta.blobId, ciphertext);
-    const digest = await sha256Hex(plaintext);
-    if (digest !== meta.sha256) {
-      throw new Error("the attachment failed its checksum; not saving");
-    }
+    const plaintext = openFile(
+      meta.keyB64,
+      meta.nonceB64,
+      meta.blobId,
+      ciphertext,
+      meta.size,
+      meta.sha256,
+    );
     return { meta, bytes: plaintext };
   }
 

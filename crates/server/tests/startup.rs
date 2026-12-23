@@ -1,6 +1,7 @@
 //! Starting the real binary: API paths stay JSON when the web client is
 //! served beside them, and the image's own bind address gets a short note
-//! rather than the full warning.
+//! rather than the full warning. The web client's files carry the security
+//! headers, and the self-hosting guide lists the same ones.
 
 #![cfg(unix)]
 
@@ -97,6 +98,92 @@ async fn api_paths_are_json_beside_the_web_client() {
             .contains("<title>web</title>")
     );
     stop(child);
+}
+
+/// Every file of the web client, and the page any other path falls back
+/// to, carries the same security headers as the API.
+#[tokio::test]
+async fn the_web_client_is_served_with_the_security_headers() {
+    if std::env::var("THRUM_TEST_DB_URL").is_ok() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir_all(web.join("assets")).unwrap();
+    std::fs::write(web.join("index.html"), "<!doctype html>").unwrap();
+    std::fs::write(web.join("assets/app.js"), "1").unwrap();
+    std::fs::write(web.join("assets/app.wasm"), "\0asm").unwrap();
+    let (child, base) = start(dir.path(), &[("THRUM_WEB_DIR", web.to_str().unwrap())]).await;
+    for path in [
+        "/",
+        "/index.html",
+        "/assets/app.js",
+        "/assets/app.wasm",
+        "/any/other/path",
+        "/v1/meta",
+        "/v1/nope",
+    ] {
+        let response = common::http_client()
+            .get(format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap();
+        for (name, value) in security_headers() {
+            assert_eq!(
+                response.headers().get(name).map(|v| v.to_str().unwrap()),
+                Some(value),
+                "{name} on {path}"
+            );
+        }
+    }
+    stop(child);
+}
+
+fn security_headers() -> [(&'static str, &'static str); 4] {
+    [
+        (
+            "Content-Security-Policy",
+            thrum_server::CONTENT_SECURITY_POLICY,
+        ),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "no-referrer"),
+        ("X-Frame-Options", "DENY"),
+    ]
+}
+
+/// An operator whose proxy serves the web client copies the headers from
+/// the guide, so the guide must list what the server sends.
+#[test]
+fn the_guide_lists_the_headers_the_server_sends() {
+    let guide = include_str!("../../../docs/self-hosting.md");
+    for (name, value) in security_headers() {
+        let line = format!("add_header {name} \"{value}\" always;");
+        assert!(guide.contains(&line), "the guide lacks: {line}");
+    }
+}
+
+/// With nothing configured the server answers on loopback only.
+#[tokio::test]
+async fn the_default_bind_is_loopback() {
+    if std::env::var("THRUM_TEST_DB_URL").is_ok() {
+        return;
+    }
+    let config = thrum_server::config::Config::from_lookup(|_| None).expect("defaults");
+    assert_eq!(config.bind, std::net::Ipv4Addr::LOCALHOST);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (child, base) = start(dir.path(), &[]).await;
+    let port = base.rsplit(':').next().unwrap();
+    // Another loopback address reaches a server bound to every address, but
+    // not one bound to 127.0.0.1 alone.
+    #[cfg(target_os = "linux")]
+    assert!(
+        std::net::TcpStream::connect(format!("127.0.0.2:{port}")).is_err(),
+        "the server listens on more than 127.0.0.1"
+    );
+    let _ = port;
+    let stderr = stop(child);
+    assert!(!stderr.contains("bound to"), "{stderr}");
 }
 
 #[tokio::test]

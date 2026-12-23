@@ -84,6 +84,18 @@ already-validated steps stay loud. A malformed payload may still print
 the dependency's panic location to stderr before it is caught; that is
 diagnostic noise, not a crash.
 
+## The web client cannot catch a panic
+
+`catch_unwind` does nothing on `wasm32-unknown-unknown`, where a panic
+ends the program. There the guards are no protection, and the web client
+depends on nothing reachable panicking. `tls_codec`'s assertion is compiled
+only into debug builds; in a release build the same input gets an error.
+
+So CI also runs the core's fuzz tests as WebAssembly
+(`scripts/test-wasm.sh`), where any panic fails the test. It runs them
+twice: in the release build users get, and in a debug build with overflow
+checks and every debug assertion but `tls_codec`'s.
+
 ## Consequences
 
 - `crates/{core,server,cli}/tests/fuzz.rs` exist and run in every `cargo

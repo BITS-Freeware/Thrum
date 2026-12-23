@@ -12,6 +12,10 @@ use thrum_core::envelope::{
     AppMessage, Body, Envelope, Kind, Outgoing, decode_envelope, encode_envelope,
 };
 use thrum_core::mls::{DeviceCrypto, Incoming};
+// On wasm, `#[test]` below is wasm-bindgen's, so the same tests run there.
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
 use thrum_core::protocol::{ClientFrame, ServerFrame, decode_payload, encode_payload};
 
 /// A tiny deterministic PRNG (xorshift64*) so fuzz runs are reproducible.

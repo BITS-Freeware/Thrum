@@ -26,7 +26,7 @@ use state::AppState;
 ///
 /// `'wasm-unsafe-eval'` is required to compile the WebAssembly module.
 /// Everything else stays on this origin.
-const CONTENT_SECURITY_POLICY: &str = "\
+pub const CONTENT_SECURITY_POLICY: &str = "\
 default-src 'self'; \
 script-src 'self' 'wasm-unsafe-eval'; \
 style-src 'self'; \

@@ -62,6 +62,11 @@ state saved by 0.2.x: start every client over with fresh state (see
   was removed and added again could send into the old group before the new
   welcome arrived: nobody could read the message, and the CLI reported it as
   sent. Now that send fails, says so, and asks for a new welcome.
+- Both clients check a downloaded attachment against the size its sender
+  declared as well as its SHA-256, in one place in the core. The per-file
+  key is wiped from memory after use and no longer prints in debug output.
+- The self-hosting guide lists the security headers a proxy must send when
+  it serves the web client's files itself.
 - A sync no longer fails when more than 64 devices have asked to be welcomed
   again. It answers 64 and leaves the rest for the next sync.
 - `serde_json` is updated to 1.0.157 for RUSTSEC-2026-0649 and
