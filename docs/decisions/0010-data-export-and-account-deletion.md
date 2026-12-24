@@ -66,9 +66,8 @@ a stolen token must not be able to do quietly. Wrong password answers
 Deletion first signs out every device of the account and closes their
 sockets, so no new request of the account starts. The database steps
 then run in one transaction, so a failure leaves the account as it
-was; requests of the account already in flight finish before it or fail
-after it commits (on PostgreSQL the transaction locks the account and
-device rows first). Inside the transaction it removes, in
+was; requests of the account already in flight finish before it or find the
+account gone (decision 0028 says what PostgreSQL locks, and in what order). Inside the transaction it removes, in
 foreign-key-safe order:
 
 1. the user's `blobs` rows, recording each id in `blob_tombstones`.

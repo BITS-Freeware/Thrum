@@ -114,6 +114,27 @@ fn verify_password(password: &str, stored: &PasswordHash) -> Result<(), ApiError
         .map_err(|_| ApiError::unauthorized("invalid_credentials"))
 }
 
+/// Hold the account's row for the rest of `tx`, so that what overlapping
+/// requests of one account spend is counted one after another. SQLite takes
+/// its write lock here. False when the account is gone.
+///
+/// Every transaction locks in the same order, so that none can wait for
+/// another in a circle: conversations, then accounts, then devices
+/// (decision 0028).
+pub(crate) async fn lock_account(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    Ok(
+        sqlx::query("UPDATE users SET created_at = created_at WHERE id = $1")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected()
+            > 0,
+    )
+}
+
 /// Create a device with its own session token for `user_id`.
 pub async fn create_device(
     db: &AnyPool,
@@ -126,10 +147,9 @@ pub async fn create_device(
     // Count and insert under a lock on the account row, so parallel logins
     // cannot pass the device cap together.
     let mut tx = db.begin().await?;
-    sqlx::query("UPDATE users SET created_at = created_at WHERE id = $1")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    if !lock_account(&mut tx, user_id).await? {
+        return Err(ApiError::unauthorized("invalid_credentials"));
+    }
     if max_devices > 0 {
         let active: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM devices WHERE user_id = $1 AND revoked_at IS NULL",

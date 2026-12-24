@@ -383,7 +383,8 @@ is withdrawn, the entry stays with the reason.
 
 - **Source**: decision 0024.
 - **Checked by**: `thrum-server`
-  `commit_order::a_message_from_an_epoch_a_commit_took_is_refused`, on both
+  `commit_order::a_message_from_an_epoch_a_commit_took_is_refused` and
+  `deletion_races::a_message_waits_for_a_commit_that_is_being_taken`, on both
   databases; `thrum-cli`
   `send_epoch::a_member_added_back_does_not_send_into_the_group_it_was_removed_from`
   and `a_message_overtaken_by_a_commit_is_encrypted_again`; the web e2e
@@ -464,10 +465,12 @@ is withdrawn, the entry stays with the reason.
   `delete_account_transfers_ownership`,
   `delete_account_hands_ownership_to_the_first_joiner_within_a_second`;
   `account_deletion::deletion_while_another_device_sends_is_all_or_nothing`
-  and `deleting_an_account_removes_its_blob_objects`, on both databases;
-  `shutdown::a_deleted_account_does_not_linger_in_the_file`.
-- **Could break under**: deletion racing an upload or an invite mint;
-  PostgreSQL cascade differences.
+  `signing_out_for_a_deletion_does_not_wait_for_sends` and
+  `deleting_an_account_removes_its_blob_objects`, and
+  `deletion_races::no_request_fails_while_an_account_is_deleted`, on both
+  databases; `shutdown::a_deleted_account_does_not_linger_in_the_file`.
+- **Could break under**: a new request that locks rows out of order
+  (decision 0028); PostgreSQL cascade differences.
 
 ### P33. Blobs expire after the retention period, and uploads respect size and daily quota
 

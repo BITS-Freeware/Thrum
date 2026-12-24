@@ -32,6 +32,21 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, code)
     }
 
+    /// The answer to a session token no live device holds. A request whose
+    /// account is deleted while it runs gets it too.
+    pub fn signed_out() -> Self {
+        Self::unauthorized("invalid_token")
+    }
+
+    /// `gone` when `error` says that a row the write refers to does not
+    /// exist (any more), and a server error otherwise.
+    pub fn if_gone(error: sqlx::Error, gone: Self) -> Self {
+        match error.as_database_error() {
+            Some(error) if error.is_foreign_key_violation() => gone,
+            _ => error.into(),
+        }
+    }
+
     pub fn forbidden(code: &'static str) -> Self {
         Self::new(StatusCode::FORBIDDEN, code)
     }

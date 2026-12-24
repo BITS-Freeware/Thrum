@@ -11,6 +11,7 @@ use axum::response::IntoResponse;
 use serde::Deserialize;
 use thrum_core::UserName;
 
+use crate::accounts::lock_account;
 use crate::auth;
 use crate::error::ApiError;
 use crate::routes::conversations::{
@@ -58,9 +59,11 @@ pub async fn add_members(
     // bring in two people who block each other.
     // People asked before hold their place, so accepting does not fail.
     let mut tx = state.db.begin().await?;
-    requests::lock_account(&mut tx, authed.user_id).await?;
     if !lock_conversation(&mut tx, &conversation_id).await? {
         return Err(ApiError::not_found());
+    }
+    if !lock_account(&mut tx, authed.user_id).await? {
+        return Err(ApiError::signed_out());
     }
     let current = requests::members_of(&mut tx, &conversation_id).await?;
     let waiting = requests::waiting_for(&mut tx, &conversation_id).await?;

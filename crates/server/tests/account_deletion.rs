@@ -6,6 +6,7 @@ mod common;
 
 use common::{TestApp, accept_requests, login, register};
 use serde_json::json;
+use thrum_server::db::Backend;
 
 fn busy_config() -> thrum_server::config::Config {
     thrum_server::config::Config {
@@ -74,8 +75,11 @@ async fn deletion_while_another_device_sends_is_all_or_nothing() {
                         .send()
                         .await
                         .unwrap();
-                    if response.status() == 401 {
-                        break;
+                    match response.status().as_u16() {
+                        201 => {}
+                        // Signed out: the deletion has started.
+                        401 => break,
+                        status => panic!("round {round}: a send got {status}"),
                     }
                 }
             })
@@ -108,6 +112,61 @@ async fn deletion_while_another_device_sends_is_all_or_nothing() {
             .unwrap();
         assert_eq!(devices, 0, "round {round}");
     }
+}
+
+/// Signing the devices out does not wait for sends in flight. A send that
+/// has checked its foreign keys holds key-share locks on the device rows
+/// until it commits, and it may still need another of them. If signing out
+/// waited for those locks while holding others, the two could deadlock, and
+/// PostgreSQL would fail one of them.
+#[tokio::test]
+async fn signing_out_for_a_deletion_does_not_wait_for_sends() {
+    let app = TestApp::spawn_with(busy_config()).await;
+    if app.state.backend == Backend::Sqlite {
+        // One writer at a time, so there are no row locks to wait for.
+        return;
+    }
+    let password = "correct horse battery";
+    register(&app, "alice", password).await;
+    let first = token(&login(&app, "alice", password, "laptop").await);
+    login(&app, "alice", password, "phone").await;
+
+    // The locks of a send in flight.
+    let mut send = app.state.db.begin().await.unwrap();
+    let locked = sqlx::query("SELECT id FROM devices FOR KEY SHARE")
+        .fetch_all(&mut *send)
+        .await
+        .unwrap();
+    assert!(locked.len() >= 2);
+
+    let deletion = tokio::spawn(
+        app.client
+            .delete(app.url("/v1/account"))
+            .bearer_auth(&first)
+            .json(&json!({ "password": password }))
+            .send(),
+    );
+    let signed_out = async {
+        while count(
+            &app,
+            "SELECT COUNT(*) FROM devices d JOIN users u ON u.id = d.user_id
+             WHERE u.username = $1 AND d.revoked_at IS NULL",
+            "alice",
+        )
+        .await
+            > 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), signed_out)
+        .await
+        .expect("signing out waited for a send in flight");
+
+    // The deletion itself waits for the send, then goes through.
+    assert!(!deletion.is_finished());
+    send.commit().await.unwrap();
+    assert_eq!(deletion.await.unwrap().unwrap().status(), 204);
 }
 
 #[tokio::test]
@@ -175,7 +234,9 @@ async fn overlapping_uploads_of_one_id_keep_the_object() {
             }
         };
         let (a, b) = tokio::join!(upload(1), upload(2));
-        assert!(a == 201 || b == 201, "round {round}: {a} {b}");
+        let mut answers = [a.as_u16(), b.as_u16()];
+        answers.sort();
+        assert_eq!(answers, [201, 409], "round {round}");
         let fetched = app
             .client
             .get(app.url(&format!("/v1/blobs/{id}")))

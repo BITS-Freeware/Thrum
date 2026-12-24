@@ -147,12 +147,30 @@ pub async fn store_message(
     let message_id = Uuid::new_v4().to_string();
     let internal = || ApiError::internal();
     let mut tx = db.begin().await.map_err(|_| internal())?;
+    let postgres = tx.backend_name() == "PostgreSQL";
+    // Conversation, account, devices: the order every transaction locks in
+    // (see `accounts::lock_account`).
+    let found = match epoch {
+        Some(MlsEpoch::Commit(_)) => {
+            crate::routes::conversations::lock_conversation(&mut tx, conversation_id).await?
+        }
+        // Wait for a commit that is taking an epoch and for a deletion that
+        // may remove the conversation, but not for other messages. SQLite has one writer, and the account's lock below
+        // makes this transaction it.
+        _ if postgres => sqlx::query("SELECT id FROM conversations WHERE id = $1 FOR SHARE")
+            .bind(conversation_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some(),
+        _ => true,
+    };
+    if !found {
+        return Err(ApiError::not_found());
+    }
+    if !crate::accounts::lock_account(&mut tx, sender_user).await? {
+        return Err(ApiError::signed_out());
+    }
     if queue_cap > 0 {
-        sqlx::query("UPDATE users SET created_at = created_at WHERE id = $1")
-            .bind(sender_user)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| internal())?;
         let queued: i64 = sqlx::query_scalar(
             "SELECT CAST(COALESCE(SUM(LENGTH(m.payload)), 0) AS BIGINT)
              FROM messages m JOIN devices d ON d.id = m.sender_device
@@ -187,12 +205,6 @@ pub async fn store_message(
     if let Some(MlsEpoch::Commit(epoch)) = epoch {
         use sha2::Digest as _;
         let hash = crate::auth::hex_encode(&sha2::Sha256::digest(payload));
-        if !crate::routes::conversations::lock_conversation(&mut tx, conversation_id)
-            .await
-            .map_err(|_| internal())?
-        {
-            return Err(ApiError::not_found());
-        }
         let (expected, last_hash, last_id, admin) =
             sqlx::query_as::<_, (Option<i64>, Option<String>, Option<String>, Option<i64>)>(
                 "SELECT commit_epoch, last_commit_hash, last_commit_id, owner_user_id
@@ -247,16 +259,31 @@ pub async fn store_message(
             .map_err(|_| internal())?;
         }
     }
-    let others: Vec<String> = sqlx::query_scalar(
+    // Hold the devices, so that none is deleted before the message is queued
+    // for it. PostgreSQL locks the rows, always in the same order; one that
+    // was being deleted is left out once that is done.
+    let hold = if postgres { "FOR KEY SHARE OF d" } else { "" };
+    let mut others: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT d.id FROM conversation_members m
          JOIN devices d ON d.user_id = m.user_id
-         WHERE m.conversation_id = $1 AND d.revoked_at IS NULL AND d.id != $2",
-    )
+         WHERE m.conversation_id = $1 AND d.revoked_at IS NULL
+         ORDER BY d.id {hold}"
+    )))
     .bind(conversation_id)
-    .bind(sender_device)
     .fetch_all(&mut *tx)
-    .await
-    .map_err(|_| internal())?;
+    .await?;
+    let Some(own) = others.iter().position(|id| id == sender_device) else {
+        // Signed out or removed since the request came in.
+        let live = sqlx::query("SELECT id FROM devices WHERE id = $1 AND revoked_at IS NULL")
+            .bind(sender_device)
+            .fetch_optional(&mut *tx)
+            .await?;
+        return Err(match live {
+            Some(_) => ApiError::not_found(),
+            None => ApiError::signed_out(),
+        });
+    };
+    others.remove(own);
     let mut recipients = others.clone();
     // A commit goes back to its sender too, in order with everything else,
     // so a sender whose reply was lost still learns its commit was taken
@@ -277,9 +304,11 @@ pub async fn store_message(
         payloads.push(welcome);
     }
     for (message, payload) in stored.iter().zip(payloads) {
+        // PostgreSQL holds all it refers to, so only on SQLite can something
+        // be gone, and then it is the conversation.
         queue_message(&mut tx, conversation_id, sender_device, message, payload)
             .await
-            .map_err(|_| internal())?;
+            .map_err(|error| ApiError::if_gone(error, ApiError::not_found()))?;
     }
     tx.commit().await.map_err(|_| internal())?;
     Ok(stored)

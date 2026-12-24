@@ -128,8 +128,9 @@ async fn backfill_signature_key(
     let bound: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT signature_key FROM devices WHERE id = $1")
             .bind(device_id)
-            .fetch_one(&state.db)
-            .await?;
+            .fetch_optional(&state.db)
+            .await?
+            .flatten();
     Ok(bound)
 }
 

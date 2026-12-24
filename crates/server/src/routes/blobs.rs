@@ -96,9 +96,13 @@ pub async fn upload(
             ));
         }
         Err(Recorded::Taken) => return Err(ApiError::conflict("blob_exists")),
+        Err(Recorded::SignedOut) => return Err(ApiError::signed_out()),
         Err(Recorded::Failed(error)) => {
-            if matches!(error, SqlxError::Database(_)) {
-                // Almost certainly the pre-check losing a race.
+            if error
+                .as_database_error()
+                .is_some_and(|error| error.is_unique_violation())
+            {
+                // An upload of the same id claimed it after the check.
                 return Err(ApiError::conflict("blob_exists"));
             }
             eprintln!(
@@ -136,6 +140,8 @@ enum Recorded {
     OverQuota,
     /// A tombstone still holds the id.
     Taken,
+    /// The uploader's account is gone.
+    SignedOut,
     Failed(SqlxError),
 }
 
@@ -157,10 +163,9 @@ async fn record_upload(
     expires_at: i64,
 ) -> Result<(), Recorded> {
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE users SET created_at = created_at WHERE id = $1")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    if !accounts::lock_account(&mut tx, user_id).await? {
+        return Err(Recorded::SignedOut);
+    }
     let used: i64 = sqlx::query_scalar(
         "SELECT CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM blobs
          WHERE uploader_id = $1 AND created_at >= $2",
