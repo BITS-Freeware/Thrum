@@ -43,6 +43,9 @@ pub async fn block(
         return Err(ApiError::bad_request("cannot_block_self"));
     }
     let mut tx = state.db.begin().await?;
+    if !crate::accounts::lock_account(&mut tx, authed.user_id).await? {
+        return Err(ApiError::signed_out());
+    }
     sqlx::query(
         "INSERT INTO blocks (user_id, blocked_user_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
     )
@@ -50,7 +53,8 @@ pub async fn block(
     .bind(target)
     .bind(crate::accounts::now())
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(|error| ApiError::if_gone(error, ApiError::not_found()))?;
     let dropped = sqlx::query(
         "DELETE FROM conversation_requests
          WHERE (user_id = $1 AND requested_by = $2) OR (user_id = $2 AND requested_by = $1)",

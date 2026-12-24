@@ -174,7 +174,9 @@ async fn an_invite_redeemed_during_a_removal_does_not_undo_it() {
         let (removed, _) = tokio::join!(remove(&app, &admin, &conv, "bob"), async {
             // Keep trying while the removal runs.
             for _ in 0..5 {
-                redeem(&app, &bob, &link).await;
+                // Still a member, or removed.
+                let answer = redeem(&app, &bob, &link).await;
+                assert!([200, 403].contains(&answer), "{answer}");
             }
         },);
         assert_eq!(removed, 204);
@@ -234,6 +236,7 @@ async fn an_add_and_a_redemption_at_once_respect_blocks() {
             !(joined.contains(&"bob".to_string()) && joined.contains(&"carol".to_string())),
             "both joined: {a} {c}"
         );
+        assert!([a, c].contains(&200) && [a, c].contains(&403), "{a} {c}");
     }
 }
 

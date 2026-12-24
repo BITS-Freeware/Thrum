@@ -90,7 +90,9 @@ pub async fn create(
     .bind(expires_at)
     .bind(max_uses)
     .execute(&state.db)
-    .await?;
+    .await
+    // The conversation cannot go before its admin does.
+    .map_err(|error| ApiError::if_gone(error, ApiError::signed_out()))?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "token": token, "expires_at": expires_at, "max_uses": max_uses })),
@@ -199,7 +201,8 @@ pub async fn redeem(
             .bind(authed.user_id)
             .bind(now)
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(|error| ApiError::if_gone(error, ApiError::signed_out()))?;
     }
     tx.commit().await?;
     if answered {

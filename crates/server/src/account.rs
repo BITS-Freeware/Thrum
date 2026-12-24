@@ -101,8 +101,9 @@ async fn export_records(
 
     let user_row = sqlx::query("SELECT id, username, created_at FROM users WHERE id = $1")
         .bind(user_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(ApiError::signed_out)?;
     let account = json!({
         "id": user_row.get::<i64, _>("id"),
         "username": user_row.get::<String, _>("username"),
@@ -441,6 +442,69 @@ async fn export_page(
     Ok((page, next))
 }
 
+/// Every conversation a deletion of the account `$1` changes, or holds rows
+/// of that others change under the conversation's lock.
+const CONVERSATIONS_OF_ACCOUNT: &str = "
+    SELECT id FROM conversations WHERE owner_user_id = $1 OR last_commit_user_id = $1
+    UNION SELECT conversation_id FROM conversation_members WHERE user_id = $1
+    UNION SELECT conversation_id FROM conversation_requests
+          WHERE user_id = $1 OR requested_by = $1
+    UNION SELECT conversation_id FROM conversation_removals WHERE user_id = $1
+    UNION SELECT conversation_id FROM invites WHERE created_by = $1
+    UNION SELECT m.conversation_id FROM messages m
+          JOIN devices d ON d.id = m.sender_device WHERE d.user_id = $1
+    ORDER BY 1";
+
+/// Start the transaction that deletes an account, holding every row that a
+/// request running at the same time could change or refer to.
+///
+/// SQLite has one writer, so the first write is enough. PostgreSQL locks
+/// rows, in the order every other transaction does ([`accounts::lock_account`]):
+/// the conversations the account is part of, its own row, its devices.
+async fn lock_everything_of(
+    state: &AppState,
+    user_id: i64,
+) -> Result<sqlx::Transaction<'static, sqlx::Any>, sqlx::Error> {
+    loop {
+        let mut tx = state.db.begin().await?;
+        if state.backend == crate::db::Backend::Sqlite {
+            accounts::lock_account(&mut tx, user_id).await?;
+            return Ok(tx);
+        }
+        let locked: Vec<String> = sqlx::query_scalar(CONVERSATIONS_OF_ACCOUNT)
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        for conversation_id in &locked {
+            // The deletion may remove the conversation, so nothing may refer
+            // to it from here on either.
+            sqlx::query("SELECT id FROM conversations WHERE id = $1 FOR UPDATE")
+                .bind(conversation_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        }
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        sqlx::query("SELECT id FROM devices WHERE user_id = $1 ORDER BY id FOR UPDATE")
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        // Nothing can refer to the account any more, but someone may have
+        // brought it into another conversation before that. Start over then,
+        // so that this one is locked in its turn too.
+        let now: Vec<String> = sqlx::query_scalar(CONVERSATIONS_OF_ACCOUNT)
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        if now.iter().all(|id| locked.contains(id)) {
+            return Ok(tx);
+        }
+        tx.rollback().await?;
+    }
+}
+
 /// `DELETE /v1/account`: password-confirmed account deletion.
 ///
 /// Signs the account's devices out, then deletes in one transaction, in
@@ -457,8 +521,9 @@ pub async fn delete_account(
     // Verify password — a live token alone is not enough.
     let user_row = sqlx::query("SELECT password_hash FROM users WHERE id = $1")
         .bind(user_id)
-        .fetch_one(&state.db)
-        .await?;
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(ApiError::signed_out)?;
     let stored: String = user_row.get("password_hash");
     accounts::check_password(&body.password, &stored).await?;
 
@@ -479,29 +544,9 @@ pub async fn delete_account(
     state.hub.disconnect(&device_ids);
 
     // Every database step runs in one transaction, so a failure leaves the
-    // account as it was. Requests of this account that were already
-    // running finish before it starts or fail after it commits: SQLite has
-    // one writer, and on PostgreSQL the account and device rows are locked
-    // against the key-share locks that writes referencing them take.
-    let mut tx = state.db.begin().await?;
-    match state.backend {
-        crate::db::Backend::Sqlite => {
-            sqlx::query("UPDATE users SET created_at = created_at WHERE id = $1")
-                .bind(user_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        crate::db::Backend::Postgres => {
-            sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-                .bind(user_id)
-                .fetch_all(&mut *tx)
-                .await?;
-            sqlx::query("SELECT id FROM devices WHERE user_id = $1 FOR UPDATE")
-                .bind(user_id)
-                .fetch_all(&mut *tx)
-                .await?;
-        }
-    }
+    // account as it was. Requests that touch the account and were already
+    // running finish before it starts or find the account gone.
+    let mut tx = lock_everything_of(&state, user_id).await?;
     let db = &mut *tx;
 
     // 1. Blob rows. Their objects are deleted after the commit; until the

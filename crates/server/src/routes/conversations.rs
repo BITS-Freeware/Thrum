@@ -94,7 +94,9 @@ pub async fn create(
         return Err(ApiError::bad_request("group_too_large"));
     }
     let mut tx = state.db.begin().await?;
-    requests::lock_account(&mut tx, authed.user_id).await?;
+    if !crate::accounts::lock_account(&mut tx, authed.user_id).await? {
+        return Err(ApiError::signed_out());
+    }
     let conversation_id = messages::create_conversation(&mut tx, authed.user_id, &name).await?;
     let asked = requests::add_or_ask(
         &mut tx,
@@ -478,7 +480,7 @@ pub async fn request_rejoin(
     if member.is_none() {
         return Err(ApiError::not_found());
     }
-    sqlx::query(
+    let asked = sqlx::query(
         "INSERT INTO rejoin_requests (conversation_id, device_id, requested_at)
          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
     )
@@ -486,7 +488,15 @@ pub async fn request_rejoin(
     .bind(&authed.device_id)
     .bind(crate::accounts::now())
     .execute(&state.db)
-    .await?;
+    .await;
+    if let Err(error) = asked {
+        let error = ApiError::if_gone(error, ApiError::not_found());
+        if error.status == StatusCode::NOT_FOUND {
+            // The conversation is gone, unless it is this device that is.
+            auth::authenticate(&state, &headers).await?;
+        }
+        return Err(error);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

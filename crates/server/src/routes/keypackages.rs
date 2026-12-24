@@ -62,10 +62,14 @@ pub async fn upload(
     // Check and insert under a lock on the device row, so parallel uploads
     // cannot pass the cap together or leave two last-resort packages.
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE devices SET label = label WHERE id = $1")
+    let live = sqlx::query("UPDATE devices SET label = label WHERE id = $1 AND revoked_at IS NULL")
         .bind(&authed.device_id)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+    if live == 0 {
+        return Err(ApiError::signed_out());
+    }
     if last_resort {
         sqlx::query("DELETE FROM key_packages WHERE device_id = $1 AND last_resort = 1")
             .bind(&authed.device_id)
@@ -162,8 +166,9 @@ async fn bind_signature_key(
     let bound: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT signature_key FROM devices WHERE id = $1")
             .bind(&authed.device_id)
-            .fetch_one(&state.db)
-            .await?;
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(ApiError::signed_out)?;
     if bound.as_deref() != Some(signature_key.as_slice()) {
         return Err(ApiError::conflict("signature_key_mismatch"));
     }

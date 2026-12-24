@@ -87,6 +87,11 @@ state saved by 0.2.x: start every client over with fresh state (see
 
 ### Fixed
 
+- Requests that run while an account is being deleted no longer get a server
+  error, and on PostgreSQL the deletion and those requests can no longer
+  deadlock (decision 0028). Every transaction now locks conversations, then
+  accounts, then devices. A caller whose own account is gone gets `401
+  invalid_token`, and a send leaves out a device that is being deleted.
 - A message is taken only in the group's current epoch (decision 0024). The
   clients send each message with `?epoch=N`, and the server answers `409
   stale_epoch` when a commit already took that epoch. The client then

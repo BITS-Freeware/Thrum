@@ -199,8 +199,9 @@ async fn overlapping_joins_stay_within_the_member_cap() {
         }
         let mut ok = 0;
         for task in tasks {
-            if task.await.unwrap() == 200 {
-                ok += 1;
+            match task.await.unwrap().as_u16() {
+                200 => ok += 1,
+                status => assert_eq!(status, 400, "round {round}"),
             }
         }
         assert_eq!(ok, 1, "round {round}");
@@ -274,8 +275,9 @@ async fn queued_bytes_per_account_are_capped() {
     }
     let mut accepted = 0;
     for task in tasks {
-        if task.await.unwrap() == 201 {
-            accepted += 1;
+        match task.await.unwrap().as_u16() {
+            201 => accepted += 1,
+            status => assert_eq!(status, 429),
         }
     }
     assert_eq!(accepted, 1, "600 + 300 fits, a second 300 does not");
@@ -490,8 +492,9 @@ async fn parallel_uploads_stay_within_the_daily_quota() {
     }
     let mut created = 0;
     for task in tasks {
-        if task.await.unwrap() == 201 {
-            created += 1;
+        match task.await.unwrap().as_u16() {
+            201 => created += 1,
+            status => assert_eq!(status, 429),
         }
     }
     assert_eq!(created, 2);
@@ -553,9 +556,14 @@ async fn parallel_key_package_uploads_stay_within_the_cap() {
                 .status()
         }));
     }
+    let mut stored = 0;
     for task in tasks {
-        task.await.unwrap();
+        match task.await.unwrap().as_u16() {
+            201 => stored += 1,
+            status => assert_eq!(status, 409),
+        }
     }
+    assert_eq!(stored, 5);
     assert_eq!(
         count(
             &app,
@@ -641,6 +649,8 @@ async fn concurrent_fetches_use_one_time_stock_first() {
                     .bearer_auth(&token)
                     .send()
                     .await
+                    .unwrap()
+                    .error_for_status()
                     .unwrap()
                     .bytes()
                     .await

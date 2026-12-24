@@ -20,7 +20,7 @@ pub async fn authenticate_token(state: &AppState, token: &str) -> Result<AuthedD
     .bind(&hash)
     .fetch_optional(&state.db)
     .await?
-    .ok_or_else(|| ApiError::unauthorized("invalid_token"))?;
+    .ok_or_else(ApiError::signed_out)?;
     Ok(AuthedDevice {
         user_id: row.0,
         username: row.1,

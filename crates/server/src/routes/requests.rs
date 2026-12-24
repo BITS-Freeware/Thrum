@@ -107,7 +107,8 @@ pub async fn accept_for(
         .bind(user_id)
         .bind(crate::accounts::now())
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(|error| ApiError::if_gone(error, ApiError::signed_out()))?;
     tx.commit().await?;
     announce_requests(state, &[user_id]).await;
     announce_newcomer(state, conversation_id, user_id).await;
@@ -144,6 +145,8 @@ pub(crate) async fn add_or_ask(
     admin_id: i64,
     newcomers: &[i64],
 ) -> Result<Vec<i64>, ApiError> {
+    // A newcomer whose account is deleted meanwhile is unknown.
+    let gone = |error| ApiError::if_gone(error, ApiError::bad_request("unknown_member"));
     let known = who_know(tx, admin_id, newcomers).await?;
     let now = crate::accounts::now();
     let mut asked = Vec::new();
@@ -155,7 +158,8 @@ pub(crate) async fn add_or_ask(
                 .bind(user_id)
                 .bind(now)
                 .execute(&mut **tx)
-                .await?;
+                .await
+                .map_err(gone)?;
             continue;
         }
         let new = sqlx::query(
@@ -168,7 +172,8 @@ pub(crate) async fn add_or_ask(
         .bind(admin_id)
         .bind(now)
         .execute(&mut **tx)
-        .await?
+        .await
+        .map_err(gone)?
         .rows_affected();
         if new > 0 {
             asked.push(*user_id);
@@ -187,20 +192,6 @@ pub(crate) async fn add_or_ask(
         }
     }
     Ok(asked)
-}
-
-/// Hold the account's row for the rest of `tx`, so that requests it makes
-/// in overlapping calls are counted one after another. Take it before a
-/// conversation's lock, as account deletion does.
-pub(crate) async fn lock_account(
-    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-    user_id: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE users SET created_at = created_at WHERE id = $1")
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
 }
 
 /// Those of `candidates` who know `admin_id`: they share a conversation that

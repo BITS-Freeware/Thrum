@@ -30,7 +30,8 @@ be taken between the answer and the send. The CLI did not ask (decision
    two_epochs`.
 2. **The server refuses a message whose epoch a commit already took**, with
    `409 stale_epoch`. It reads the epoch in the transaction that stores the
-   message, and stores nothing when it refuses.
+   message, under a lock that waits for a commit being taken, and stores
+   nothing when it refuses.
 3. **The sender catches up and encrypts again.** The commit that took the
    epoch was queued for the device before the refusal, so a catch-up
    applies it, and the message is encrypted for the group as it is now.
