@@ -2,7 +2,7 @@
 
 An open-source messenger with only the core features: accounts, one-to-one and group messaging, attachments, and end-to-end encryption by default. No cryptocurrency, mini-apps, ads, or paid tiers.
 
-Status: version 0.2.1. See [CHANGELOG.md](CHANGELOG.md) for this release and [STATUS.md](STATUS.md) for where work stands. [ROADMAP.md](ROADMAP.md) records the 0.1.0 plan.
+Status: early, before 1.0. The [latest release](https://github.com/BITS-Freeware/Thrum/releases/latest) is the version to run; [CHANGELOG.md](CHANGELOG.md) says what changed in each one, [STATUS.md](STATUS.md) says where work stands, and [ROADMAP.md](ROADMAP.md) records the plan.
 
 ## Design in Brief
 
@@ -10,6 +10,10 @@ Status: version 0.2.1. See [CHANGELOG.md](CHANGELOG.md) for this release and [ST
 - **Rust core and server.** One shared core crate holds the protocol and client logic. The web client uses it through WebAssembly, and later native apps can use the same crate.
 - **Self-hostable.** One server binary with SQLite for small installs and Postgres for larger ones.
 - **No phone number required.** Accounts are a username plus the devices that hold its keys.
+
+## Web Pages
+
+Thrum has no website or product page yet. Its public pages are this repository and its [releases](https://github.com/BITS-Freeware/Thrum/releases), which carry the release notes. A page published anywhere else is added to this list, and every page on the list is checked after each release and each change that a visitor can see.
 
 ## License
 
