@@ -379,7 +379,12 @@ is withdrawn, the entry stays with the reason.
   arrives" cover a second copy. `thrum-cli`
   `cut_connections::whichever_frame_a_connection_is_lost_at_each_message_is_shown_once`
   loses the connection at each frame of a catch-up, in both directions,
-  closed or gone silent.
+  closed or gone silent. A request that reaches the server twice (decision
+  0029): `thrum-server`
+  `commit_order::a_repeated_send_gets_its_id_again_after_a_commit` and
+  `copies_of_a_send_at_once_are_stored_once`, and `thrum-cli`
+  `send_epoch::a_message_whose_request_is_repeated_after_a_commit_shows_once`,
+  on both databases.
 - **Could break under**: a crash between storing and fan-out; an ack for a
   message the device never processed; a client that takes a lost connection
   for the end of the queue.
@@ -417,8 +422,9 @@ is withdrawn, the entry stays with the reason.
 - **Checked by**: `thrum-server` `ws::expired_undelivered_messages_are_dropped`;
   `retention::a_message_goes_when_its_last_recipient_has_it`,
   `acknowledgements_at_once_leave_no_message`,
-  `a_message_to_nobody_is_not_stored` and
-  `expired_and_orphaned_messages_are_swept`, on both databases.
+  `a_message_to_nobody_is_not_stored`,
+  `expired_and_orphaned_messages_are_swept`, and
+  `what_was_sent_is_forgotten_after_a_while`, on both databases.
 
 ### P28. Clients drop MLS messages they cannot process instead of failing
 

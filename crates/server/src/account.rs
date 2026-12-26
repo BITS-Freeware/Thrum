@@ -169,6 +169,25 @@ async fn export_records(
     })
     .collect();
 
+    let recent_sends: Vec<serde_json::Value> = sqlx::query(
+        "SELECT s.device_id, s.content_hash, s.message_id, s.sent_at FROM recent_sends s
+         JOIN devices d ON d.id = s.device_id
+         WHERE d.user_id = $1 ORDER BY s.sent_at, s.content_hash",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?
+    .iter()
+    .map(|r| {
+        json!({
+            "device_id": r.get::<String, _>("device_id"),
+            "sha256": r.get::<String, _>("content_hash"),
+            "message_id": r.get::<String, _>("message_id"),
+            "sent_at": r.get::<i64, _>("sent_at"),
+        })
+    })
+    .collect();
+
     let conv_rows = sqlx::query(
         "SELECT c.id, c.name, c.created_at, cm.joined_at, u.username AS owner
          FROM conversations c
@@ -333,6 +352,7 @@ async fn export_records(
             "devices": devices,
             "key_packages": key_packages,
             "key_package_uploads": key_package_uploads,
+            "recent_sends": recent_sends,
             "conversations": conversations,
             "removals": removals,
             "requests": requests,

@@ -80,6 +80,7 @@ state saved by 0.2.x: start every client over with fresh state (see
   builds, which keeps tests at the default caps fast.
 - The account export (format version 2) also holds the caller's blocks,
   the invites they minted, their stored key packages and upload history,
+  the hashes of what their devices sent in the last hour,
   the conversations they were removed from, their devices' signature keys,
   and when each message was queued and delivered. Everything but the
   messages comes from one database snapshot (decision 0010, #26).
@@ -90,6 +91,11 @@ state saved by 0.2.x: start every client over with fresh state (see
 
 ### Fixed
 
+- A request that reaches the server twice is one message or one change to the
+  group, also when another change was taken in between (decision 0029, #76).
+  Before, the second copy was refused, so the client sent the message again
+  and everyone read it twice. The server remembers what each device sent for
+  an hour, by hash.
 - When a device signs out or is revoked, or an account is deleted, the server
   tells one connected member of each conversation to sync, as it does for a
   newcomer. That member's device takes the keys out of the group at once.

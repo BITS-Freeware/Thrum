@@ -4,7 +4,7 @@ mod common;
 
 use common::{TestApp, accept_requests, login, register};
 use serde_json::{Value, json};
-use thrum_server::messages::{cleanup_expired, mark_delivered, undelivered_page};
+use thrum_server::messages::{cleanup_expired, forget_sends, mark_delivered, undelivered_page};
 
 const PW: &str = "a long enough password";
 
@@ -151,4 +151,36 @@ async fn expired_and_orphaned_messages_are_swept() {
         .await
         .unwrap();
     assert_eq!(left, [fresh]);
+}
+
+/// That a message was sent is remembered for a while after the message is
+/// gone, so that a repeated request is recognized (decision 0029), and then
+/// forgotten.
+#[tokio::test]
+async fn what_was_sent_is_forgotten_after_a_while() {
+    let app = TestApp::spawn().await;
+    let alice = user(&app, "alice").await;
+    let conv = conversation(&app, &alice, &[]).await;
+    let path = format!("/v1/conversations/{conv}/messages?epoch=0");
+    for payload in [b"old".as_slice(), b"new"] {
+        let sent = app.post_bytes(&path, Some(tok(&alice)), payload).await;
+        assert_eq!(sent.status(), 201);
+        // Whatever was sent before this one becomes old.
+        if payload == b"old" {
+            sqlx::query("UPDATE recent_sends SET sent_at = 10")
+                .execute(&app.state.db)
+                .await
+                .unwrap();
+        }
+    }
+    let left = async || -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM recent_sends")
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap()
+    };
+    forget_sends(&app.state.db, 10).await.unwrap();
+    assert_eq!(left().await, 2, "exactly at the limit");
+    forget_sends(&app.state.db, 11).await.unwrap();
+    assert_eq!(left().await, 1);
 }

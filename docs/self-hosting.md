@@ -169,7 +169,8 @@ The web client and the API send `Content-Security-Policy`,
 
 Messages the server queues for offline devices are deleted after seven
 days; clients fetch everything they missed when they reconnect. The
-server keeps no delivered message history at all.
+server keeps no delivered message history at all, only a hash of what each
+device sent in the last hour, to recognize a repeated request.
 
 ## PostgreSQL
 
