@@ -96,6 +96,22 @@ fn known_epoch(stored: Option<i64>) -> u64 {
     stored.map_or(0, |epoch| u64::try_from(epoch).unwrap_or_default())
 }
 
+/// How long the server remembers what a device sent, in seconds: longer
+/// than anything on the way repeats a request whose sender still waits for
+/// the answer.
+pub const RECENT_SENDS_SECONDS: i64 = 60 * 60;
+
+/// What [`store_message`] lists a send under. The conversation is only in
+/// the hash, so the list does not say who sent where.
+fn send_hash(conversation_id: &str, payload: &[u8]) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::new()
+        .chain_update(conversation_id)
+        .chain_update(payload)
+        .finalize();
+    crate::auth::hex_encode(&digest)
+}
+
 /// Store an opaque message and fan delivery rows out to every live device
 /// of every member except the sending device (a commit goes to the
 /// sending device as well).
@@ -112,9 +128,14 @@ fn known_epoch(stored: Option<i64>) -> u64 {
 /// advanced past is refused with `409 stale_epoch`, so two devices that
 /// commit at once cannot both be relayed and split the group. A commit for
 /// a later epoch than the server expects is taken, because commits sent
-/// without an epoch (older clients) advance the group unseen. A retry of the
-/// last commit taken, byte for byte, gets that commit's id again and is not
-/// queued twice, so a sender whose reply was lost can learn it went through.
+/// without an epoch (older clients) advance the group unseen.
+///
+/// A commit or an application message that this device already sent, byte for
+/// byte, gets its id again and is not queued twice, whatever epoch the group
+/// is in by now (decision 0029). MLS never makes the same bytes twice, so it
+/// is the same request, repeated. The server remembers them for
+/// [`RECENT_SENDS_SECONDS`], and the last commit it took for as long as it is
+/// the last, so a sender whose reply was lost can still learn it went through.
 ///
 /// An application message for an epoch a commit already took is refused the
 /// same way (decision 0024): its sender has not applied that commit, so it
@@ -132,7 +153,7 @@ fn known_epoch(stored: Option<i64>) -> u64 {
 /// so the next member to sync does not replace them again.
 ///
 /// Returns the messages stored, in order, each with the devices it was
-/// queued for. The first is `payload`; a repeated commit is given alone and
+/// queued for. The first is `payload`; a repeated one is given alone and
 /// queued for nobody.
 pub async fn store_message(
     db: &AnyPool,
@@ -169,6 +190,24 @@ pub async fn store_message(
     }
     if !crate::accounts::lock_account(&mut tx, sender_user).await? {
         return Err(ApiError::signed_out());
+    }
+    // Before anything that could refuse it: its first copy was taken. The
+    // account's lock above makes two copies at once wait for each other.
+    let hash = epoch.map(|_| send_hash(conversation_id, payload));
+    if let Some(hash) = &hash {
+        let sent: Option<String> = sqlx::query_scalar(
+            "SELECT message_id FROM recent_sends WHERE device_id = $1 AND content_hash = $2",
+        )
+        .bind(sender_device)
+        .bind(hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(id) = sent {
+            return Ok(vec![Stored {
+                id,
+                recipients: Vec::new(),
+            }]);
+        }
     }
     if queue_cap > 0 {
         let queued: i64 = sqlx::query_scalar(
@@ -310,6 +349,18 @@ pub async fn store_message(
             .await
             .map_err(|error| ApiError::if_gone(error, ApiError::not_found()))?;
     }
+    if let Some(hash) = &hash {
+        sqlx::query(
+            "INSERT INTO recent_sends (device_id, content_hash, message_id, sent_at)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(sender_device)
+        .bind(hash)
+        .bind(&stored[0].id)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await.map_err(|_| internal())?;
     Ok(stored)
 }
@@ -380,6 +431,23 @@ pub async fn cleanup_expired(db: &AnyPool, keep_older_than: i64) -> Result<(), s
     .await?;
     for message_id in done {
         delete_if_delivered(db, &message_id).await?;
+    }
+    Ok(())
+}
+
+/// Forget what was sent before `sent_before` (see [`store_message`]). The
+/// sweeper runs this once a minute, and looks before it writes, as
+/// [`cleanup_expired`] does.
+pub async fn forget_sends(db: &AnyPool, sent_before: i64) -> Result<(), sqlx::Error> {
+    let old: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recent_sends WHERE sent_at < $1")
+        .bind(sent_before)
+        .fetch_one(db)
+        .await?;
+    if old > 0 {
+        sqlx::query("DELETE FROM recent_sends WHERE sent_at < $1")
+            .bind(sent_before)
+            .execute(db)
+            .await?;
     }
     Ok(())
 }

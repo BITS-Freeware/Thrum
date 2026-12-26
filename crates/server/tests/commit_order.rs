@@ -370,3 +370,79 @@ async fn only_the_admin_restarts_a_group_and_what_came_before_is_stale() {
     let next = send(&app, &alice, &conv, b"again", Some(2 * RESTART)).await;
     assert_eq!(next.0, 201);
 }
+
+/// A request can reach the server twice, with a commit or the delivery of
+/// the message in between. The second copy gets the id of the first and
+/// changes nothing, so its sender does not send the message again (decision
+/// 0029).
+#[tokio::test]
+async fn a_repeated_send_gets_its_id_again_after_a_commit() {
+    let app = TestApp::spawn().await;
+    let alice = user(&app, "alice").await;
+    let bob = user(&app, "bob").await;
+    let token = alice["token"].as_str().unwrap();
+    let conv = conversation(&app, token, &["bob"]).await;
+    let other = conversation(&app, token, &["bob"]).await;
+
+    let (status, first) = send_with(&app, &bob, &conv, b"hello", "?epoch=0").await;
+    assert_eq!(status, 201);
+    let first = first.unwrap();
+    let (_, commit) = send(&app, &alice, &conv, b"commit", Some(0)).await;
+    let (_, next) = send(&app, &bob, &conv, b"next commit", Some(1)).await;
+    assert!(next.is_some());
+    // Alice has it, so the server deletes it, but not that it was sent.
+    thrum_server::messages::mark_delivered(&app.state.db, &first, &device(&alice))
+        .await
+        .unwrap();
+
+    let messages = async || -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap()
+    };
+    let before = messages().await;
+    let again = send_with(&app, &bob, &conv, b"hello", "?epoch=0").await;
+    assert_eq!(again, (201, Some(first.clone())));
+    assert_eq!(queued_for(&app, &first).await, Vec::<String>::new());
+    // The same goes for a commit that is not the last one any more.
+    let again = send(&app, &alice, &conv, b"commit", Some(0)).await;
+    assert_eq!(again, (201, commit));
+    assert_eq!(messages().await, before, "nothing more is stored");
+
+    // Only the same bytes from the same device in the same conversation are
+    // a repeat.
+    assert_eq!(
+        send_with(&app, &bob, &conv, b"hello!", "?epoch=0").await.0,
+        409
+    );
+    assert_eq!(
+        send_with(&app, &alice, &conv, b"hello", "?epoch=0").await.0,
+        409
+    );
+    let (status, elsewhere) = send_with(&app, &bob, &other, b"hello", "?epoch=0").await;
+    assert_eq!(status, 201);
+    assert_ne!(elsewhere, Some(first));
+}
+
+/// Copies that arrive together are one message too.
+#[tokio::test]
+async fn copies_of_a_send_at_once_are_stored_once() {
+    let app = TestApp::spawn().await;
+    let alice = user(&app, "alice").await;
+    let _bob = user(&app, "bob").await;
+    let conv = conversation(&app, alice["token"].as_str().unwrap(), &["bob"]).await;
+    for round in 0..10 {
+        let payload = format!("message {round}");
+        let send = || send_with(&app, &alice, &conv, payload.as_bytes(), "?epoch=0");
+        let (one, two, three) = tokio::join!(send(), send(), send());
+        assert_eq!(one.0, 201);
+        assert_eq!(one, two);
+        assert_eq!(one, three);
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 10);
+}

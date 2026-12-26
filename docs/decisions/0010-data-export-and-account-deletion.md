@@ -18,6 +18,8 @@ server knows about the calling user:
 - `key_packages`: the stored key packages by id, device, upload time and
   whether each is the last-resort one, and `key_package_uploads`: the
   SHA-256 and time of every one-time package uploaded (decision 0022);
+- `recent_sends`: what the user's devices sent in the last hour, by hash,
+  with the message's id and the time (decision 0029);
 - `conversations`: id, name, creation time, when the user joined, the
   member list, the owner, and the user's open requests to be welcomed again
   (decision 0020), for every conversation the user belongs to;

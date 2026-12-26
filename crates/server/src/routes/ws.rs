@@ -231,6 +231,8 @@ pub fn spawn_sweeper(state: AppState) {
             // fatal.
             let keep_older_than = now() - state.cfg.queue_ttl_seconds;
             let _ = messages::cleanup_expired(&state.db, keep_older_than).await;
+            let sent_before = now() - messages::RECENT_SENDS_SECONDS;
+            let _ = messages::forget_sends(&state.db, sent_before).await;
             // Clean up expired blobs: rows and stored objects.
             blobs::sweep_expired(&state.db, state.blob_store.as_ref()).await;
         }

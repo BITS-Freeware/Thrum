@@ -112,6 +112,15 @@ fn columns() -> BTreeMap<&'static str, Vec<(&'static str, Column)>> {
             ],
         ),
         (
+            "recent_sends",
+            vec![
+                ("device_id", At("recent_sends.device_id")),
+                ("content_hash", At("recent_sends.sha256")),
+                ("message_id", At("recent_sends.message_id")),
+                ("sent_at", At("recent_sends.sent_at")),
+            ],
+        ),
+        (
             "conversations",
             vec![
                 ("id", At("conversations.id")),
@@ -373,7 +382,7 @@ async fn an_export_holds_everything_the_server_stores() {
 
     let sent = app
         .post_bytes(
-            &format!("/v1/conversations/{own}/messages"),
+            &format!("/v1/conversations/{own}/messages?epoch=0"),
             Some(tok(&alice)),
             b"from alice",
         )
