@@ -107,9 +107,17 @@ write paths only ever inserted rows that satisfy the constraints.
 The CLI grows `export` (writes the JSON document to a file, default
 `thrum-export.json`) and `delete-account --password ... --yes` (the
 `--yes` flag is a second, local confirmation; on success the CLI removes
-the saved session file because its token is dead, and leaves the local
-message store in place). The web client can surface both later; the API
-is what other clients build on.
+everything the device kept: the session, the keys, the message history, and
+saved attachments). The API is what other clients build on.
+
+Since 2026-12-26 the web client has both on its Account page. The export is
+the server's document, saved as `thrum-export.json`. Deletion asks for the
+password, and on success clears the browser's keys, history, and session.
+A wrong password changes nothing.
+
+Since then, the server also tells one connected member of each conversation
+the account was in to sync, so that its devices leave the encrypted groups
+at once (decision 0013).
 
 ## Limitations
 

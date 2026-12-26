@@ -52,6 +52,9 @@ state saved by 0.2.x: start every client over with fresh state (see
   steps of 2^32 for each restart. Conversations have a `last_commit_by`, the
   sender of the last commit the server took.
 - The web client lets an admin remove a member on the group's page.
+- The web client has an Account page, reached from Devices, where people
+  download the data the server holds about them and delete their account
+  (decision 0010). Until now only the CLI could do either.
 - `GET /v1/blocks` lists the users the caller blocks, `thrum blocks` prints
   them, and the web client's Devices page has a button to unblock each.
 
@@ -87,6 +90,19 @@ state saved by 0.2.x: start every client over with fresh state (see
 
 ### Fixed
 
+- When a device signs out or is revoked, or an account is deleted, the server
+  tells one connected member of each conversation to sync, as it does for a
+  newcomer. That member's device takes the keys out of the group at once.
+  Before, they stayed until a member next happened to sync, and the web client
+  went on listing the person until then. It now also reads the member list
+  again whenever the group changes.
+- The CLI no longer takes a connection that broke off, or went silent, for
+  the end of its queue. It connects again, and fails if the rest still does
+  not come. Before, it could go on with a send or a change to the group
+  without having read a change that was still waiting.
+- Logging out of the web client waits for a message that is being applied,
+  so nothing is written back after the browser's storage is cleared, and
+  drops unsent drafts.
 - Requests that run while an account is being deleted no longer get a server
   error, and on PostgreSQL the deletion and those requests can no longer
   deadlock (decision 0028). Every transaction now locks conversations, then

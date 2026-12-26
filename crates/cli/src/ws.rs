@@ -69,12 +69,23 @@ pub async fn recv(
     run(session, options, false, interpret, emit).await
 }
 
-/// How long [`drain`] waits for the server to finish sending the queue.
+/// How long [`drain`] waits for the server's next frame.
 const DRAIN_TIMEOUT_SECS: u64 = 10;
+
+/// The start of the error [`drain`] returns when the connection ended before
+/// the server had sent the whole queue.
+const CUT: &str = "the connection ended before everything queued was here";
+
+/// Whether an error from [`drain`] means that the connection was cut. What
+/// was applied is acknowledged; connecting again gets the rest.
+pub fn is_cut(error: &str) -> bool {
+    error.starts_with(CUT)
+}
 
 /// Apply everything queued for this device, then return: once the server
 /// says the queue is sent and has confirmed every acknowledgement. Use this
-/// before anything that needs a current group state.
+/// before anything that needs a current group state. Fails when the
+/// connection ends, or the server goes quiet, before the queue is sent.
 pub async fn drain(
     session: &Session,
     interpret: impl AsyncFnMut(&str, &str, &str, &[u8]) -> Result<Option<String>, String>,
@@ -112,9 +123,18 @@ async fn run(
     let auth = ClientFrame::Auth {
         token: session.token.clone(),
     };
-    send_frame(&mut sink, &auth).await?;
+    // While draining, a connection that takes no more frames is a cut one.
+    let not_sent = |error: String| {
+        if until_caught_up {
+            format!("{CUT}: {error}")
+        } else {
+            error
+        }
+    };
+    send_frame(&mut sink, &auth).await.map_err(not_sent)?;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(options.timeout_secs);
+    let timeout = Duration::from_secs(options.timeout_secs);
+    let mut deadline = tokio::time::Instant::now() + timeout;
     let mut seen = HashSet::new();
     let mut awaiting_ack: Option<String> = None;
     let mut unconfirmed = HashSet::new();
@@ -130,7 +150,22 @@ async fn run(
             }
         }
         let incoming = tokio::time::timeout_at(deadline, source.next()).await;
+        if until_caught_up {
+            // A long queue may take a while. Only silence ends the wait.
+            deadline = tokio::time::Instant::now() + timeout;
+        }
         match incoming {
+            // The queue is not here in full, so the caller's groups may be
+            // behind. Once it is, only a confirmation is missing, and the
+            // server offers that message again.
+            Err(_elapsed) if until_caught_up && !caught_up => {
+                return Err("the server stopped sending before everything queued was here".into());
+            }
+            Ok(None) if until_caught_up && !caught_up => return Err(CUT.into()),
+            Ok(Some(Err(error))) if until_caught_up && !caught_up => {
+                return Err(format!("{CUT}: {error}"));
+            }
+            Ok(Some(Err(_))) if until_caught_up => return Ok(Received::Done),
             Err(_elapsed) => return Ok(Received::Done), // quiet for the whole timeout
             Ok(None) => return Ok(Received::Done),      // server closed the connection
             Ok(Some(Err(error))) => return Err(format!("websocket error: {error}")),
@@ -172,7 +207,8 @@ async fn run(
                                 message_id: message_id.clone(),
                             },
                         )
-                        .await?;
+                        .await
+                        .map_err(not_sent)?;
                         unconfirmed.insert(message_id.clone());
                         if options.once {
                             awaiting_ack = Some(message_id);

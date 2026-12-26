@@ -10,6 +10,7 @@ use sqlx::Row;
 use crate::accounts;
 use crate::auth::{self, AuthedDevice};
 use crate::error::ApiError;
+use crate::routes::requests;
 use crate::state::AppState;
 
 /// A device as the user sees it.
@@ -150,15 +151,20 @@ pub async fn revoke(
     if owner.0 != authed.user_id {
         return Err(ApiError::not_found());
     }
-    sqlx::query("UPDATE devices SET revoked_at = $1, token_hash = 'revoked:' || id WHERE id = $2 AND revoked_at IS NULL")
+    let revoked = sqlx::query("UPDATE devices SET revoked_at = $1, token_hash = 'revoked:' || id WHERE id = $2 AND revoked_at IS NULL")
         .bind(accounts::now())
         .bind(&device_id)
         .execute(&state.db)
-        .await?;
+        .await?
+        .rows_affected();
     sqlx::query("DELETE FROM key_packages WHERE device_id = $1")
         .bind(&device_id)
         .execute(&state.db)
         .await?;
     state.hub.disconnect(&[device_id]);
+    if revoked > 0 {
+        let conversations = requests::conversations_of(&state.db, authed.user_id).await?;
+        requests::announce_departure(&state, &conversations).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }

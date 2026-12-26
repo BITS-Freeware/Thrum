@@ -101,11 +101,17 @@ export class LiveConnection {
     this.connect();
   }
 
-  stop(): void {
+  /**
+   * Close the connection for good. Resolves once the frame being applied is
+   * done, so that nothing is written after it; the ones behind it are left
+   * queued.
+   */
+  async stop(): Promise<void> {
     this.closed = true;
     this.socket?.close();
     this.socket = null;
     this.onChange(false);
+    await this.processing;
   }
 
   private connect(): void {
@@ -152,7 +158,7 @@ export class LiveConnection {
    * chain must keep flowing for later connections.
    */
   private async deliver(from: Stream, text: string): Promise<void> {
-    if (from.stopped) return;
+    if (from.stopped || this.closed) return;
     if (isCaughtUp(text)) {
       from.live = true;
       if (this.socket === from.socket) this.drained = true;

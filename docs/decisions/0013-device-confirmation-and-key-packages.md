@@ -41,6 +41,9 @@ Points 6 and 7 of decision 0006 are superseded by this record.
   exported to the web client through wasm).
 - Revoking a device stops delivery immediately. The leaf leaves the group
   when another member syncs, so a later message is not decryptable by the
-  revoked device.
+  revoked device. Since 2026-12-26 the server asks one connected member to
+  sync when a device signs out or is revoked, or an account is deleted, with
+  the `changed` frame of decision 0026. If nobody is connected, the next
+  member to sync does it.
 - Two members who sync a removal at the same moment can each try to commit.
   A failed removal is logged and the next sync tries again.

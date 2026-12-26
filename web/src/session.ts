@@ -31,8 +31,6 @@ import { initWasm } from "./wasmModule";
 import { Api, ApiError, type ConversationInfo, type Session } from "./api";
 import {
   LOCAL_NOTE,
-  clearDeviceJson,
-  clearSession,
   getMessage,
   loadConversations,
   loadDeviceJson,
@@ -253,7 +251,10 @@ export class CryptoSession {
     await this.persist();
   }
 
-  /** Log out: revoke the session on the server and drop the keys. */
+  /**
+   * Log out: revoke the session on the server, and drop the keys and the
+   * history. The caller stops the live connection first.
+   */
   async logout(): Promise<void> {
     if (!this.session) return;
     try {
@@ -261,12 +262,19 @@ export class CryptoSession {
     } catch {
       // The session may already be gone; clear locally regardless.
     }
-    const username = this.session.username;
-    await clearSession();
-    await clearDeviceJson(username);
-    await wipeEverything();
-    this.session = null;
-    this.device = null;
+    await this.forgetEverything();
+  }
+
+  /**
+   * Drop the keys, the history, and everything else this browser holds.
+   * It waits for a running job, which could write some of it back.
+   */
+  async forgetEverything(): Promise<void> {
+    await this.exclusive(async () => {
+      this.session = null;
+      this.device = null;
+      await wipeEverything();
+    });
   }
 
   /** Create a conversation and its MLS group; the creator is admin. */
@@ -1335,6 +1343,13 @@ export class CryptoSession {
       await this.persist();
       if (after.length > 0) await this.pinGroupKeys(conversationId);
       await this.noteRosterDiff(conversationId, before, after);
+      try {
+        // Who is in the conversation, and who runs it, may have changed too.
+        await this.refreshConversation(conversationId);
+      } catch (error) {
+        // The commit is applied; the next look at the chat list catches up.
+        console.warn("could not refresh the conversation after a commit", error);
+      }
       this.notify();
       return;
     }

@@ -119,6 +119,11 @@ button[type="submit"] {
   font-weight: 600;
 }
 
+button[type="submit"].danger {
+  background: var(--error);
+  border-color: var(--error);
+}
+
 button.linkish {
   background: none;
   border: none;
@@ -300,7 +305,7 @@ button:disabled {
 }
 
 .panel button {
-  flex: 0;
+  flex: none;
 }
 
 output {

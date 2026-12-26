@@ -15,6 +15,7 @@ use crate::auth;
 use crate::client_ip::{self, TrustedNet};
 use crate::error::ApiError;
 use crate::ratelimit::{Limit, account_key};
+use crate::routes::requests;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -134,6 +135,8 @@ pub async fn logout(
         .execute(&state.db)
         .await?;
     state.hub.disconnect(&[authed.device_id]);
+    let conversations = requests::conversations_of(&state.db, authed.user_id).await?;
+    requests::announce_departure(&state, &conversations).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

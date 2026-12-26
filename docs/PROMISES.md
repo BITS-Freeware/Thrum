@@ -184,9 +184,11 @@ is withdrawn, the entry stays with the reason.
 - **Source**: docs/threat-model.md:83-88; decision 0013 (Consequences);
   CHANGELOG.md (0.2.0, Security).
 - **Checked by**: `thrum-cli` `device_security::tests::a_revoked_device_cannot_read_messages_sent_afterwards`;
-  `thrum-core` `roster::tests::later_devices_wait_and_revoked_devices_are_removed`.
-- **Could break under**: no remaining member syncing for a long time (the
-  window between revocation and removal is open until someone syncs); two
+  `thrum-core` `roster::tests::later_devices_wait_and_revoked_devices_are_removed`;
+  `thrum-server`
+  `requests::a_member_who_is_connected_hears_that_a_device_or_an_account_is_gone`.
+- **Could break under**: no remaining member connected (the window between
+  revocation and removal is then open until someone syncs); two
   members removing at once; a failed removal that is never retried.
 
 ### P14. A client adds a fetched key package only when its credential is the device that was asked for
@@ -348,7 +350,7 @@ is withdrawn, the entry stays with the reason.
 - **Source**: CHANGELOG.md (0.1.0: "an offline queue that replays
   undelivered messages, and delivery acknowledgements");
   docs/threat-model.md:28-30.
-- **Checked by**: Partial. `thrum-server`
+- **Checked by**: `thrum-server`
   `restart::a_crash_loses_no_message_and_repeats_only_what_was_not_acknowledged`
   (the server is killed between send and acknowledgement),
   `ws::live_delivery_and_ack_stop_queueing`,
@@ -374,10 +376,13 @@ is withdrawn, the entry stays with the reason.
   and "payloads that lead nowhere are dealt with once".
   `mls::tests::a_duplicate_is_ignored_and_the_next_message_reads` and the web
   e2e test "a message delivered twice shows once, and its sender's next one
-  arrives" cover a second copy. Gap: no test in this repository drops
-  frames on the wire.
+  arrives" cover a second copy. `thrum-cli`
+  `cut_connections::whichever_frame_a_connection_is_lost_at_each_message_is_shown_once`
+  loses the connection at each frame of a catch-up, in both directions,
+  closed or gone silent.
 - **Could break under**: a crash between storing and fan-out; an ack for a
-  message the device never processed; reconnect during catch-up.
+  message the device never processed; a client that takes a lost connection
+  for the end of the queue.
 
 ### P41. A message is taken only in the group's current epoch
 
@@ -453,7 +458,8 @@ is withdrawn, the entry stays with the reason.
   fails until it is listed), on both databases; `account::export_empty_account`,
   `export_requires_auth`;
   `membership_policy::an_export_holds_only_the_callers_own_traffic` and
-  `an_export_holds_what_the_caller_sent_in_a_conversation_they_left`.
+  `an_export_holds_what_the_caller_sent_in_a_conversation_they_left`; the web
+  e2e test "an account's data can be downloaded, and the account deleted".
 - **Could break under**: a write that lands between the pages of messages
   (documented in decision 0010).
 
@@ -468,7 +474,9 @@ is withdrawn, the entry stays with the reason.
   `signing_out_for_a_deletion_does_not_wait_for_sends` and
   `deleting_an_account_removes_its_blob_objects`, and
   `deletion_races::no_request_fails_while_an_account_is_deleted`, on both
-  databases; `shutdown::a_deleted_account_does_not_linger_in_the_file`.
+  databases; `shutdown::a_deleted_account_does_not_linger_in_the_file`; the
+  web e2e test "an account's data can be downloaded, and the account
+  deleted".
 - **Could break under**: a new request that locks rows out of order
   (decision 0028); PostgreSQL cascade differences.
 

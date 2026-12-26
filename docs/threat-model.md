@@ -143,7 +143,8 @@ Has the device's local storage, not the server.
   encryption. *(mitigation for other local accounts: tested in the CLI
   file-mode test; at-rest encryption is a documented limitation.)*
 - Can be cut off from the future: revoking the device kills its session, and
-  the next sync by a remaining member removes its MLS leaf, so a message sent
+  the next sync by a remaining member removes its MLS leaf (the server asks a
+  connected member to sync at once), so a message sent
   after that removal is unreadable to the revoked device. The server itself
   cannot remove the leaf. *(mitigation: decision 0013; tested by the CLI
   device-security test, which loads the revoked device's keys and checks that

@@ -6,7 +6,7 @@
 //! 0026). Until then the server delivers nothing to them, and tells them
 //! only who asks and how many people are in the conversation.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -272,29 +272,61 @@ pub(crate) async fn announce_requests(state: &AppState, users: &[i64]) {
 }
 
 /// Tell one member that is connected to sync, so that the newcomer's
-/// devices are let into the group now and not whenever someone next looks:
-/// the admin if possible, and otherwise whoever joined first. One is enough,
-/// and more would only race each other for the epoch. If nobody is
-/// connected, the next member to sync does it.
+/// devices are let into the group now and not whenever someone next looks.
 pub(crate) async fn announce_newcomer(state: &AppState, conversation_id: &str, newcomer: i64) {
-    let members = sqlx::query_scalar::<_, i64>(
-        "SELECT m.user_id FROM conversation_members m
+    if let Some(device) = member_online(state, conversation_id, Some(newcomer)).await {
+        state.hub.broadcast(&[device], &ServerFrame::Changed);
+    }
+}
+
+/// Tell one connected member of each of these conversations to sync, so that
+/// a device that was signed out, or the devices of a deleted account, leave
+/// the groups now and not whenever someone next looks.
+pub(crate) async fn announce_departure(state: &AppState, conversations: &[String]) {
+    let mut devices = BTreeSet::new();
+    for conversation_id in conversations {
+        devices.extend(member_online(state, conversation_id, None).await);
+    }
+    let devices: Vec<String> = devices.into_iter().collect();
+    state.hub.broadcast(&devices, &ServerFrame::Changed);
+}
+
+/// A connected device that can change the group of a conversation: the
+/// admin's if possible, and otherwise that of whoever joined first. One is
+/// enough, and more would only race each other for the epoch. If nobody is
+/// connected, the next member to sync does what there is to do.
+async fn member_online(
+    state: &AppState,
+    conversation_id: &str,
+    except: Option<i64>,
+) -> Option<String> {
+    let devices: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT m.user_id, d.id FROM conversation_members m
          JOIN conversations c ON c.id = m.conversation_id
-         WHERE m.conversation_id = $1 AND m.user_id <> $2
-         ORDER BY CASE WHEN m.user_id = c.owner_user_id THEN 0 ELSE 1 END, m.join_seq",
+         JOIN devices d ON d.user_id = m.user_id AND d.revoked_at IS NULL
+         WHERE m.conversation_id = $1
+         ORDER BY CASE WHEN m.user_id = c.owner_user_id THEN 0 ELSE 1 END, m.join_seq,
+                  d.created_at, d.id",
     )
     .bind(conversation_id)
-    .bind(newcomer)
     .fetch_all(&state.db)
     .await
     .unwrap_or_default();
-    for user_id in members {
-        let devices = devices_of(state, user_id).await.unwrap_or_default();
-        if let Some(device) = devices.into_iter().find(|id| state.hub.is_connected(id)) {
-            state.hub.broadcast(&[device], &ServerFrame::Changed);
-            return;
-        }
-    }
+    devices
+        .into_iter()
+        .find(|(user, device)| Some(*user) != except && state.hub.is_connected(device))
+        .map(|(_, device)| device)
+}
+
+/// The conversations this user is in.
+pub(crate) async fn conversations_of<'a>(
+    db: impl sqlx::Executor<'a, Database = sqlx::Any>,
+    user_id: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT conversation_id FROM conversation_members WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_all(db)
+        .await
 }
 
 async fn devices_of(state: &AppState, user_id: i64) -> Result<Vec<String>, sqlx::Error> {

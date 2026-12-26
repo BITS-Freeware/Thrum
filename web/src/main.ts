@@ -1,6 +1,6 @@
 /// Thrum web client: a small chat client over the same protocol as the
 /// CLI. Screens: register/login, chat list, new chat, conversation, group
-/// details, devices. All rendering is plain DOM, all state lives in
+/// details, devices, account. All rendering is plain DOM, all state lives in
 /// IndexedDB plus the CryptoSession.
 
 import { Api, ApiError, type JoinRequest } from "./api";
@@ -90,6 +90,11 @@ function render(): Promise<void> {
       case "devices":
         await renderDevices();
         break;
+      case "account":
+        // Nothing on it changes with incoming messages, and drawing it again
+        // would drop a password being typed.
+        if (!document.getElementById("delete-account")) renderAccount();
+        break;
       default:
         window.location.hash = "#/chats";
     }
@@ -105,6 +110,9 @@ function errorText(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.code === "invalid_credentials") return "Wrong username or password.";
     if (error.code === "username_taken") return "That name is already taken.";
+    if (error.code === "invalid_token") {
+      return "This browser is signed out. Log out here, then log in again.";
+    }
     if (error.code === "too_large") return "That file is over this server's size limit.";
     if (error.code === "quota_exceeded") return "Daily upload quota reached on this server.";
     if (error.code === "not_admin") return "Only the group's admin can do that.";
@@ -153,14 +161,30 @@ function logoutLink(): HTMLAnchorElement {
   link.addEventListener("click", (event) => {
     event.preventDefault();
     void (async () => {
-      live?.stop();
+      await live?.stop();
       await session?.logout();
-      session = null;
-      window.location.hash = "#/login";
-      render();
+      showLogin();
     })();
   });
   return link;
+}
+
+/** After the session is gone from this browser. */
+function showLogin(): void {
+  session = null;
+  for (const conversation of Object.keys(drafts)) delete drafts[conversation];
+  window.location.hash = "#/login";
+  void render();
+}
+
+/** Hand `blob` to the browser as a download named `name`. */
+function saveFile(blob: Blob, name: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
+  URL.revokeObjectURL(url);
 }
 
 // --- register / login ---
@@ -600,13 +624,7 @@ function messageItem(conversationId: string, message: StoredMessage): HTMLLIElem
         try {
           const { meta, bytes } = await session!.fetchAttachment(message.messageId);
           const binary = new Uint8Array(bytes);
-          const blob = new Blob([binary], { type: meta.mime });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = cleanFileName(meta.name);
-          a.click();
-          URL.revokeObjectURL(url);
+          saveFile(new Blob([binary], { type: meta.mime }), cleanFileName(meta.name));
         } catch (caught) {
           showNotice(errorText(caught));
         }
@@ -833,7 +851,7 @@ function restartSection(conversation: StoredConversation): HTMLElement {
 async function renderDevices(): Promise<void> {
   screen.replaceChildren();
   const back = navLink("Back", "#/chats");
-  screen.append(header("Devices", [back]));
+  screen.append(header("Devices", [back, navLink("Account", "#/account")]));
   const main = document.createElement("div");
   main.className = "panel";
   const list = document.createElement("ul");
@@ -922,6 +940,91 @@ async function renderDevices(): Promise<void> {
   screen.append(main);
 }
 
+// --- account ---
+
+function renderAccount(): void {
+  screen.replaceChildren();
+  screen.append(header("Account", [navLink("Back", "#/devices"), logoutLink()]));
+
+  const data = document.createElement("section");
+  data.className = "panel";
+  const dataHeading = document.createElement("h2");
+  dataHeading.textContent = "Your data";
+  const dataText = document.createElement("p");
+  dataText.textContent =
+    "Download everything the server holds about you as a JSON file. Your messages are in it " +
+    "encrypted, because the server cannot read them.";
+  const download = document.createElement("button");
+  download.type = "button";
+  download.textContent = "Download my data";
+  download.addEventListener("click", () => {
+    void (async () => {
+      download.disabled = true;
+      try {
+        saveFile(await session!.api.exportAccount(), "thrum-export.json");
+      } catch (caught) {
+        showNotice(errorText(caught));
+      } finally {
+        download.disabled = false;
+      }
+    })();
+  });
+  data.append(dataHeading, dataText, download);
+
+  const removal = document.createElement("section");
+  removal.className = "panel";
+  removal.id = "delete-account";
+  const heading = document.createElement("h2");
+  heading.textContent = "Delete your account";
+  const text = document.createElement("p");
+  text.textContent =
+    "This signs out all your devices and deletes your account, your files, and your place in " +
+    "every conversation from the server. It also clears this browser. Other people keep the " +
+    "messages they already have, and nobody can use your username again. It cannot be undone.";
+  const form = document.createElement("form");
+  const label = document.createElement("label");
+  label.textContent = "Password";
+  const password = document.createElement("input");
+  password.name = "password";
+  password.type = "password";
+  password.autocomplete = "current-password";
+  password.required = true;
+  label.append(password);
+  const submit = document.createElement("button");
+  submit.type = "submit";
+  submit.className = "danger";
+  submit.textContent = "Delete my account";
+  const error = document.createElement("p");
+  error.className = "error";
+  error.setAttribute("role", "alert");
+  error.hidden = true;
+  form.append(label, submit);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void (async () => {
+      error.hidden = true;
+      submit.disabled = true;
+      try {
+        await session!.api.deleteAccount(password.value);
+      } catch (caught) {
+        error.textContent =
+          caught instanceof ApiError && caught.code === "invalid_credentials"
+            ? "Wrong password. Nothing was deleted."
+            : errorText(caught);
+        error.hidden = false;
+        submit.disabled = false;
+        return;
+      }
+      await live?.stop();
+      await session?.forgetEverything();
+      showLogin();
+      showNotice("Your account is deleted.");
+    })();
+  });
+  removal.append(heading, text, form, error);
+  screen.append(data, removal);
+}
+
 // --- shared bits ---
 
 /** AGPL source link. The server's configured URL replaces the default. */
@@ -998,7 +1101,7 @@ function followServerChange(): void {
 }
 
 function startLive(): void {
-  live?.stop();
+  void live?.stop();
   if (!session) return;
   session.onActivity = scheduleLiveRefresh;
   session.onServerChange = followServerChange;

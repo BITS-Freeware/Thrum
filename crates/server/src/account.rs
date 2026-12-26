@@ -12,6 +12,7 @@ use sqlx::Row;
 use crate::accounts;
 use crate::auth;
 use crate::error::ApiError;
+use crate::routes::requests;
 use crate::state::AppState;
 
 /// `GET /v1/account/export`: everything the server knows about the caller
@@ -549,6 +550,9 @@ pub async fn delete_account(
     let mut tx = lock_everything_of(&state, user_id).await?;
     let db = &mut *tx;
 
+    // Who is left in these has to take the account's devices out of the group.
+    let conversations = requests::conversations_of(&mut *db, user_id).await?;
+
     // 1. Blob rows. Their objects are deleted after the commit; until the
     //    store confirms each one, a tombstone keeps its id from being
     //    claimed again and lets the sweeper retry.
@@ -659,6 +663,7 @@ pub async fn delete_account(
     tx.commit().await?;
     // A device that connected between the sign-out and the commit.
     state.hub.disconnect(&device_ids);
+    requests::announce_departure(&state, &conversations).await;
 
     for blob_id in &blob_ids {
         if crate::blobs::delete_object(state.blob_store.as_ref(), blob_id)
