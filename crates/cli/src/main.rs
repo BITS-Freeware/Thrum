@@ -330,7 +330,8 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             // the group.
             // A message that came before a commit it needs is left queued
             // and stops the connection; connecting again takes the queue
-            // in the server's order.
+            // in the server's order. A connection cut before the whole queue
+            // was here is made again too.
             let mut shown = 0usize;
             let mut tries = 0;
             loop {
@@ -348,7 +349,7 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
                 .await;
                 match result {
                     Err(error)
-                        if thrum_cli::chat::is_early(&error)
+                        if (thrum_cli::chat::is_early(&error) || thrum_cli::ws::is_cut(&error))
                             && tries < thrum_cli::chat::EARLY_TRIES =>
                     {
                         tries += 1;

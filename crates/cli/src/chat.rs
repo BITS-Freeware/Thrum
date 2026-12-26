@@ -1115,7 +1115,8 @@ impl Chat {
     ///
     /// A message that arrives before a commit it needs stops the connection
     /// with the message left queued (see [`EARLY`]); catching up connects
-    /// again, and the server sends the queue in its own order.
+    /// again, and the server sends the queue in its own order. A connection
+    /// that was cut before the queue was here is made again too.
     pub async fn catch_up(&self) -> Result<(), String> {
         let mut tries = 0;
         loop {
@@ -1129,7 +1130,11 @@ impl Chat {
             )
             .await;
             match result {
-                Err(error) if is_early(&error) && tries < EARLY_TRIES => tries += 1,
+                Err(error)
+                    if (is_early(&error) || crate::ws::is_cut(&error)) && tries < EARLY_TRIES =>
+                {
+                    tries += 1;
+                }
                 result => return result,
             }
         }

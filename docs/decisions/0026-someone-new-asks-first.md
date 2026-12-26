@@ -57,7 +57,9 @@ trust and to undo, so it was chosen.
 9. **A new frame, `changed`, says that something changed which no message
    carries.** It holds nothing else. A client that gets it looks at its
    requests and syncs. Each device of a user also gets it when a request to
-   them comes, is withdrawn, or is answered on another device.
+   them comes, is withdrawn, or is answered on another device. One member
+   also gets it when a device or an account in a conversation is gone
+   (decision 0013).
 10. **Naming someone approves the devices they have then**, whether they join
     at once or are asked. A device they add before they accept waits for the
     asker's approval if the asker's client knew the account already (decision

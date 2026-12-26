@@ -116,12 +116,6 @@ export async function saveSession(session: Session): Promise<void> {
   });
 }
 
-export async function clearSession(): Promise<void> {
-  await withStore("session", "readwrite", (store) => {
-    store.clear();
-  });
-}
-
 // --- device keys (never leaves the page) ---
 
 export async function loadDeviceJson(username: string): Promise<string | null> {
@@ -133,12 +127,6 @@ export async function loadDeviceJson(username: string): Promise<string | null> {
 export async function saveDeviceJson(username: string, json: string): Promise<void> {
   await withStore("keys", "readwrite", (store) => {
     store.put(json, username);
-  });
-}
-
-export async function clearDeviceJson(username: string): Promise<void> {
-  await withStore("keys", "readwrite", (store) => {
-    store.delete(username);
   });
 }
 

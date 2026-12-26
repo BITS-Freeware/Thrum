@@ -421,3 +421,55 @@ async fn an_acceptance_does_not_survive_a_withdrawal() {
         assert_eq!(answer(&app, &bob, &id, "accept").await.0, 404);
     }
 }
+
+/// A device that is signed out, and the devices of a deleted account, stay
+/// in the encrypted group until a member takes them out. One member who is
+/// connected is told at once, the admin first.
+#[tokio::test]
+async fn a_member_who_is_connected_hears_that_a_device_or_an_account_is_gone() {
+    let app = TestApp::spawn().await;
+    let alice = user(&app, "alice").await;
+    let bob = user(&app, "bob").await;
+    let carol = user(&app, "carol").await;
+    let id = created(&app, &alice, &["bob", "carol"]).await;
+    for token in [&bob, &carol] {
+        assert_eq!(answer(&app, token, &id, "accept").await.0, 200);
+    }
+    let (mut alices, _) = connect(&app, &alice).await;
+    let (mut carols, _) = connect(&app, &carol).await;
+
+    // Bob signs out on one device, and revokes another. Revoking it again
+    // changes nothing.
+    let phone = login(&app, "bob", PW, "phone").await;
+    let tablet = login(&app, "bob", PW, "tablet").await;
+    let phone = phone["token"].as_str().unwrap();
+    assert_eq!(
+        call(&app, "DELETE", "/v1/sessions/current", phone, json!({}))
+            .await
+            .0,
+        204
+    );
+    assert_eq!(next(&mut alices).await, Some(ServerFrame::Changed));
+    let path = format!("/v1/devices/{}", tablet["device_id"].as_str().unwrap());
+    assert_eq!(call(&app, "DELETE", &path, &bob, json!({})).await.0, 204);
+    assert_eq!(next(&mut alices).await, Some(ServerFrame::Changed));
+    assert_eq!(call(&app, "DELETE", &path, &bob, json!({})).await.0, 204);
+    assert_eq!(next(&mut alices).await, None);
+
+    // He deletes his account.
+    let password = json!({ "password": PW });
+    let gone = call(&app, "DELETE", "/v1/account", &bob, password.clone()).await;
+    assert_eq!(gone.0, 204);
+    assert_eq!(next(&mut alices).await, Some(ServerFrame::Changed));
+    assert_eq!(
+        seen(&app, &alice, &id).await["members"],
+        json!(["alice", "carol"])
+    );
+    assert_eq!(next(&mut carols).await, None, "one member is enough");
+
+    // With the admin gone, it is carol's turn.
+    let gone = call(&app, "DELETE", "/v1/account", &alice, password).await;
+    assert_eq!(gone.0, 204);
+    assert_eq!(next(&mut carols).await, Some(ServerFrame::Changed));
+    assert_eq!(seen(&app, &carol, &id).await["members"], json!(["carol"]));
+}

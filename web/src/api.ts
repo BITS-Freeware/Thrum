@@ -115,6 +115,22 @@ export class Api {
     await this.expectOk(await this.call("DELETE", "/v1/sessions/current"));
   }
 
+  /** Everything the server knows about the caller, as a JSON document (decision 0010). */
+  async exportAccount(): Promise<Blob> {
+    const response = await this.expectOk(await this.call("GET", "/v1/account/export"));
+    try {
+      return await response.blob();
+    } catch (error) {
+      // The server streams the document; it broke off part way.
+      throw new ApiError(0, `the download broke off: ${String(error)}`);
+    }
+  }
+
+  /** Delete the caller's account for good. The server checks the password again. */
+  async deleteAccount(password: string): Promise<void> {
+    await this.expectOk(await this.call("DELETE", "/v1/account", { json: { password } }));
+  }
+
   async listDevices(): Promise<{ id: string; label: string; created_at: number; active: boolean }[]> {
     const body = await this.expectJson<
       { id: string; label: string; created_at: number; active: boolean }[]
