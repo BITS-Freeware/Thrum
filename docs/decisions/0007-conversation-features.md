@@ -20,6 +20,7 @@ modeling.
    membership is authoritative. Clients mirror the check for fast feedback.
    Admin transfer and multi-admin are future work; nothing in the schema
    assumes a single admin except the column.
+   *(Decision 0030: the admin can hand the role to another member.)*
 2. **Invite tokens are bearer secrets, hashed at rest, shown once.** `invite`
    mints a 32-byte random hex token and returns it once; the server stores
    only its SHA-256 hash, exactly like session tokens. Redeeming exchanges

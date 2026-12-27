@@ -2,7 +2,8 @@
 //!
 //! The MLS layer lives entirely in clients; the server only tracks which
 //! users are in a conversation so it can fan payloads out to their devices.
-//! The conversation's admin (its creator) decides membership.
+//! The conversation's admin decides membership: its creator, until they hand
+//! the role to another member.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -15,7 +16,7 @@ use crate::accounts::lock_account;
 use crate::auth;
 use crate::error::ApiError;
 use crate::routes::conversations::{
-    blocked_among, conversation_info, group_too_large, lock_conversation, require_admin,
+    blocked_among, conversation_info, group_too_large, lock_as_admin, require_admin,
 };
 use crate::routes::requests;
 use crate::state::AppState;
@@ -59,9 +60,7 @@ pub async fn add_members(
     // bring in two people who block each other.
     // People asked before hold their place, so accepting does not fail.
     let mut tx = state.db.begin().await?;
-    if !lock_conversation(&mut tx, &conversation_id).await? {
-        return Err(ApiError::not_found());
-    }
+    lock_as_admin(&mut tx, &conversation_id, authed.user_id).await?;
     if !lock_account(&mut tx, authed.user_id).await? {
         return Err(ApiError::signed_out());
     }
@@ -106,7 +105,8 @@ pub async fn add_members(
 
 /// `DELETE /v1/conversations/{conversation_id}/members/{username}`: remove a
 /// member. Admin only; the admin cannot remove themselves, so a group never
-/// loses its admin through its own commands. For someone who has not answered
+/// loses its admin through its own commands: they hand the role over first
+/// (see [`hand_over`]). For someone who has not answered
 /// a request yet, this withdraws it. Removing someone the admin
 /// already removed answers `204` again.
 pub async fn remove_member(
@@ -135,9 +135,7 @@ pub async fn remove_member(
     // redeemed at the same time is checked either before the removal or
     // against its record.
     let mut tx = state.db.begin().await?;
-    if !lock_conversation(&mut tx, &conversation_id).await? {
-        return Err(ApiError::not_found());
-    }
+    lock_as_admin(&mut tx, &conversation_id, authed.user_id).await?;
     let removed =
         sqlx::query("DELETE FROM conversation_members WHERE conversation_id = $1 AND user_id = $2")
             .bind(&conversation_id)
@@ -186,4 +184,108 @@ pub async fn remove_member(
         requests::announce_requests(&state, &[user_id]).await;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HandOverBody {
+    /// The member who becomes the admin.
+    pub username: String,
+}
+
+/// `PUT /v1/conversations/{conversation_id}/admin`: make another member the
+/// admin (decision 0030). Admin only; the caller stays a member. What the
+/// former admin left open ends with their role: invites stop working and
+/// unanswered requests are withdrawn. Naming the member who already is the
+/// admin changes nothing and succeeds, so a client can retry.
+pub async fn hand_over(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    axum::Json(body): axum::Json<HandOverBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let authed = auth::authenticate(&state, &headers).await?;
+    let name =
+        UserName::new(&body.username).map_err(|_| ApiError::bad_request("invalid_username"))?;
+    match make_admin(&state, &conversation_id, authed.user_id, &name).await {
+        Ok(told) => requests::announce_requests(&state, &told).await,
+        Err(refused) => {
+            // A member sees who the admin is, so a repeat may be told that it
+            // is done. Anyone else keeps the answer they got.
+            if refused.code != "not_admin" || !is_admin(&state, &conversation_id, &name).await? {
+                return Err(refused);
+            }
+        }
+    }
+    Ok(Json(
+        conversation_info(&state, &conversation_id, authed.user_id).await?,
+    ))
+}
+
+/// Hand the conversation over from `admin_id` to the member called `name`.
+/// Returns whose devices have to hear of it.
+async fn make_admin(
+    state: &AppState,
+    conversation_id: &str,
+    admin_id: i64,
+    name: &UserName,
+) -> Result<Vec<i64>, ApiError> {
+    require_admin(state, conversation_id, admin_id).await?;
+    let mut tx = state.db.begin().await?;
+    lock_as_admin(&mut tx, conversation_id, admin_id).await?;
+    // Membership does not change while the conversation is held, and no
+    // account in it is deleted. Whoever is not in it gets one answer, whether
+    // or not the name exists.
+    let successor = sqlx::query_as::<_, (i64,)>(
+        "SELECT m.user_id FROM conversation_members m JOIN users u ON u.id = m.user_id
+         WHERE m.conversation_id = $1 AND lower(u.username) = lower($2)",
+    )
+    .bind(conversation_id)
+    .bind(name.as_str())
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(|(id,)| id)
+    .ok_or_else(|| ApiError::bad_request("not_a_member"))?;
+    if successor == admin_id {
+        return Ok(Vec::new());
+    }
+    sqlx::query("UPDATE conversations SET owner_user_id = $1 WHERE id = $2")
+        .bind(successor)
+        .bind(conversation_id)
+        .execute(&mut *tx)
+        .await?;
+    // The new admin cannot see which invites are out, and with one the former
+    // admin would go on deciding who comes in.
+    sqlx::query(
+        "UPDATE invites SET revoked_at = $1 WHERE conversation_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(crate::accounts::now())
+    .bind(conversation_id)
+    .execute(&mut *tx)
+    .await?;
+    // Whoever has not answered was asked by someone who no longer runs it.
+    let mut told = requests::waiting_for(&mut tx, conversation_id).await?;
+    sqlx::query("DELETE FROM conversation_requests WHERE conversation_id = $1")
+        .bind(conversation_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    told.extend([admin_id, successor]);
+    Ok(told)
+}
+
+/// Whether the account called `name` is the conversation's admin.
+async fn is_admin(
+    state: &AppState,
+    conversation_id: &str,
+    name: &UserName,
+) -> Result<bool, sqlx::Error> {
+    let admin = sqlx::query_as::<_, (i64,)>(
+        "SELECT 1 FROM conversations c JOIN users u ON u.id = c.owner_user_id
+         WHERE c.id = $1 AND lower(u.username) = lower($2)",
+    )
+    .bind(conversation_id)
+    .bind(name.as_str())
+    .fetch_optional(&state.db)
+    .await?;
+    Ok(admin.is_some())
 }

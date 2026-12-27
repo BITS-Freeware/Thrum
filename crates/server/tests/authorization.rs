@@ -90,6 +90,12 @@ fn routes() -> Vec<(&'static str, &'static str, Value, Outsider)> {
             none.clone(),
             NotFound,
         ),
+        (
+            "PUT",
+            "/v1/conversations/{conversation_id}/admin",
+            json!({ "username": "alice" }),
+            NotFound,
+        ),
         ("GET", "/v1/conversations", none.clone(), OwnOnly),
         (
             "POST",

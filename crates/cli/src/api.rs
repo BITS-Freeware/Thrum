@@ -784,6 +784,24 @@ impl Client {
         Self::checked(response).await.map(|_| ())
     }
 
+    /// Make another member the admin; admin only.
+    pub async fn hand_over(
+        &self,
+        token: &str,
+        conversation_id: &str,
+        username: &str,
+    ) -> Result<(), String> {
+        let response = self
+            .http
+            .put(self.endpoint(&["v1", "conversations", conversation_id, "admin"])?)
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "username": username }))
+            .send()
+            .await
+            .map_err(|error| format!("request failed: {error}"))?;
+        Self::checked(response).await.map(|_| ())
+    }
+
     /// Mint an invite token for a conversation; admin only.
     pub async fn create_invite(
         &self,

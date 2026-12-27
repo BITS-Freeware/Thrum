@@ -123,6 +123,17 @@ enum Command {
         #[arg(long)]
         member: String,
     },
+    /// Make another member the admin of a conversation; admin only.
+    ///
+    /// You stay a member, and only the new admin can give the role back.
+    /// Invite links stop working, and people who have not answered a request
+    /// to join are no longer asked.
+    MakeAdmin {
+        #[arg(long)]
+        conversation: String,
+        #[arg(long)]
+        member: String,
+    },
     /// Start a conversation's encryption over, for when no device is left that
     /// could let the others back in; admin only. Remove anyone who should not
     /// be in it first.
@@ -406,6 +417,16 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             let chat = Chat::open(client, session, &cli.state_file)?;
             chat.remove_member(conversation, member).await?;
             thrum_cli::outln!("removed {member}");
+        }
+        Command::MakeAdmin {
+            conversation,
+            member,
+        } => {
+            let session = load_session(&cli.state_file, base)?;
+            client
+                .hand_over(&session.token, conversation, member)
+                .await?;
+            thrum_cli::outln!("{member} is now the admin of {conversation}");
         }
         Command::Invite { conversation } => {
             let session = load_session(&cli.state_file, base)?;

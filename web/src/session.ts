@@ -1056,6 +1056,12 @@ export class CryptoSession {
     await this.refreshConversation(conversationId);
   }
 
+  /** Make another member the admin (admin). */
+  async handOver(conversationId: string, username: string): Promise<void> {
+    await this.api.handOver(conversationId, username);
+    await this.refreshConversation(conversationId);
+  }
+
   /** Mint an invite token (admin). */
   async createInvite(conversationId: string): Promise<string> {
     return await this.api.createInvite(conversationId);
@@ -1455,18 +1461,7 @@ export class CryptoSession {
   }
 
   private async noteRoster(conversationId: string, text: string): Promise<void> {
-    await saveMessage({
-      conversationId,
-      messageId: `${LOCAL_NOTE}${text}`,
-      sender: "thrum",
-      text,
-      edited: false,
-      deleted: false,
-      createdAt: Date.now(),
-      replyTo: null,
-      attachment: null,
-      readBy: [],
-    });
+    await saveNote(conversationId, text);
   }
 
   private async noteRosterDiff(
@@ -1487,8 +1482,29 @@ export class CryptoSession {
   }
 }
 
-/** Keep the server's view of a conversation for the screens. */
+/** Add a note of this client's own to a conversation. */
+async function saveNote(conversationId: string, text: string): Promise<void> {
+  await saveMessage({
+    conversationId,
+    messageId: `${LOCAL_NOTE}${text}`,
+    sender: "thrum",
+    text,
+    edited: false,
+    deleted: false,
+    createdAt: Date.now(),
+    replyTo: null,
+    attachment: null,
+    readBy: [],
+  });
+}
+
+/** Keep the server's view of a conversation for the screens, and note when
+ * someone else runs it than before (decisions 0010 and 0030). */
 async function storeConversation(info: ConversationInfo): Promise<void> {
+  const before = (await loadConversations()).find((entry) => entry.id === info.id);
+  if (before?.admin && info.admin && before.admin !== info.admin) {
+    await saveNote(info.id, `${info.admin} is the admin now`);
+  }
   await saveConversation({
     id: info.id,
     members: info.members,

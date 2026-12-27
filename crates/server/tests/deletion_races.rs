@@ -144,6 +144,8 @@ async fn keep_busy(caller: Caller, shared: String, other: String, stop: Arc<Atom
             .await;
         let back = json!({ "members": [other] });
         caller.json("POST", &format!("{conv}/members"), back).await;
+        let next = json!({ "username": other });
+        caller.json("PUT", &format!("{conv}/admin"), next).await;
         // A conversation of the caller's own, with the other in it.
         if let Some(own) = caller.conversation(&[&other]).await {
             caller.commit(&own).await;

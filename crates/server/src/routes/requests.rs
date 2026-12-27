@@ -261,7 +261,8 @@ pub(crate) async fn waiting_for(
 }
 
 /// Tell the connected devices of these users that the requests waiting for
-/// them changed: one came, was withdrawn, or was answered on another device.
+/// them changed (one came, was withdrawn, or was answered on another device),
+/// or that they became or stopped being an admin.
 /// The others see it the next time they look.
 pub(crate) async fn announce_requests(state: &AppState, users: &[i64]) {
     for user_id in users {
