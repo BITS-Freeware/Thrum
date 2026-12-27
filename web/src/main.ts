@@ -8,14 +8,19 @@ import { LiveConnection } from "./live";
 import { CryptoSession } from "./session";
 import { clean, cleanFileName, cleanMessage } from "./text";
 import {
+  changePassphrase,
+  hasPassphrase,
+  isLocked,
   LOCAL_NOTE,
   loadConversations,
   loadMessages,
   saveMessage,
   type StoredConversation,
   type StoredMessage,
+  unlock,
   wipeEverything,
 } from "./db";
+import { minPassphraseChars } from "./wasm/thrum_wasm.js";
 
 const screen = document.getElementById("screen") as HTMLElement;
 
@@ -96,7 +101,7 @@ function render(): Promise<void> {
       case "account":
         // Nothing on it changes with incoming messages, and drawing it again
         // would drop a password being typed.
-        if (!document.getElementById("delete-account")) renderAccount();
+        if (!document.getElementById("delete-account")) await renderAccount();
         break;
       default:
         window.location.hash = "#/chats";
@@ -563,11 +568,16 @@ async function renderConversation(conversationId: string): Promise<void> {
     if (!text || tooEarly) return;
     void (async () => {
       send.disabled = true;
+      // Whatever is typed from here on is the next message.
+      delete drafts[conversationId];
+      input.value = "";
       try {
         await session!.sendText(conversationId, text);
-        delete drafts[conversationId];
         await render();
       } catch (caught) {
+        // Back to where it was, unless the next one has been started.
+        drafts[conversationId] ||= text;
+        await render();
         showNotice(errorText(caught));
       } finally {
         send.disabled = false;
@@ -982,7 +992,8 @@ async function renderDevices(): Promise<void> {
 
 // --- account ---
 
-function renderAccount(): void {
+async function renderAccount(): Promise<void> {
+  const protection = await passphraseSection();
   screen.replaceChildren();
   screen.append(header("Account", [navLink("Back", "#/devices"), logoutLink()]));
 
@@ -1062,7 +1073,102 @@ function renderAccount(): void {
     })();
   });
   removal.append(heading, text, form, error);
-  screen.append(data, removal);
+  screen.append(protection, data, removal);
+}
+
+/** A labeled passphrase field. */
+function passphraseField(
+  text: string,
+  name: string,
+  autocomplete: "current-password" | "new-password",
+): [HTMLLabelElement, HTMLInputElement] {
+  const label = document.createElement("label");
+  label.textContent = text;
+  const input = document.createElement("input");
+  input.name = name;
+  input.type = "password";
+  input.autocomplete = autocomplete;
+  input.required = true;
+  label.append(input);
+  return [label, input];
+}
+
+/** Let the page show what it is about to do before a step that keeps it
+ * busy: a passphrase takes about a second to turn into keys. */
+async function shown(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 50));
+}
+
+/** Set, change, or remove the passphrase of this browser (decision 0031). */
+async function passphraseSection(): Promise<HTMLElement> {
+  const isSet = await hasPassphrase();
+  const section = document.createElement("section");
+  section.className = "panel";
+  const heading = document.createElement("h2");
+  heading.textContent = "Passphrase for this browser";
+  const text = document.createElement("p");
+  text.textContent = isSet
+    ? "What this browser saves is encrypted. It asks for the passphrase each time you open Thrum."
+    : "Encrypt your keys, messages, and session in this browser, so that nobody who gets hold of " +
+      "this device can read them. It asks for the passphrase each time you open Thrum. If you " +
+      "forget it, nobody can recover it, and this browser starts over without its messages.";
+  const form = document.createElement("form");
+  const [currentLabel, currentInput] = passphraseField(
+    "Current passphrase",
+    "current",
+    "current-password",
+  );
+  const [newLabel, newInput] = passphraseField("New passphrase", "new", "new-password");
+  const [againLabel, againInput] = passphraseField("Repeat it", "again", "new-password");
+  const submit = document.createElement("button");
+  submit.type = "submit";
+  submit.textContent = isSet ? "Change passphrase" : "Set passphrase";
+  if (isSet) form.append(currentLabel);
+  form.append(newLabel, againLabel, submit);
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.textContent = "Remove passphrase";
+  if (isSet) form.append(remove);
+  const error = document.createElement("p");
+  error.className = "error";
+  error.setAttribute("role", "alert");
+  error.hidden = true;
+
+  const change = async (passphrase: string | null, done: string): Promise<void> => {
+    error.hidden = true;
+    submit.disabled = remove.disabled = true;
+    await shown();
+    try {
+      await changePassphrase(isSet ? currentInput.value : null, passphrase);
+    } catch (caught) {
+      const wrong = caught instanceof Error && caught.name === "WrongPassphraseError";
+      error.textContent = wrong ? "Wrong passphrase. Nothing has changed." : errorText(caught);
+      error.hidden = false;
+      submit.disabled = remove.disabled = false;
+      return;
+    }
+    section.replaceWith(await passphraseSection());
+    showNotice(done);
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const least = minPassphraseChars();
+    if ([...newInput.value].length < least) {
+      error.textContent = `A passphrase needs at least ${least} characters. A few words are better.`;
+    } else if (newInput.value !== againInput.value) {
+      error.textContent = "The two passphrases differ.";
+    } else {
+      void change(newInput.value, isSet ? "Passphrase changed." : "Passphrase set.");
+      return;
+    }
+    error.hidden = false;
+  });
+  remove.addEventListener("click", () => {
+    // The new passphrase plays no part in this, so the form is not checked.
+    if (currentInput.reportValidity()) void change(null, "Passphrase removed.");
+  });
+  section.append(heading, text, form, error);
+  return section;
 }
 
 // --- shared bits ---
@@ -1236,10 +1342,76 @@ function renderOldStateNotice(message: string): Promise<void> {
   });
 }
 
-/** Boot: take the device lock, restore a stored session, then render. */
+/** Ask for the passphrase of this browser's data until it is right, or the
+ * person chooses to start over without the data. */
+function renderUnlock(): Promise<void> {
+  return new Promise((done) => {
+    screen.replaceChildren();
+    const main = document.createElement("main");
+    main.className = "auth";
+    const heading = document.createElement("h1");
+    heading.textContent = "Thrum is locked";
+    const text = document.createElement("p");
+    text.textContent = "What this browser saved is encrypted. Enter its passphrase to go on.";
+    const form = document.createElement("form");
+    const [label, input] = passphraseField("Passphrase", "passphrase", "current-password");
+    const submit = document.createElement("button");
+    submit.type = "submit";
+    submit.textContent = "Unlock";
+    form.append(label, submit);
+    const error = document.createElement("p");
+    error.className = "error";
+    error.setAttribute("role", "alert");
+    error.hidden = true;
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void (async () => {
+        error.hidden = true;
+        submit.disabled = true;
+        await shown();
+        try {
+          await unlock(input.value);
+          done();
+        } catch (caught) {
+          const wrong = caught instanceof Error && caught.name === "WrongPassphraseError";
+          error.textContent = wrong ? "Wrong passphrase." : errorText(caught);
+          error.hidden = false;
+          submit.disabled = false;
+          input.select();
+        }
+      })();
+    });
+
+    const forgotten = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = "Forgot it?";
+    const advice = document.createElement("p");
+    advice.textContent =
+      "Nobody can recover a passphrase. You can start over: this clears the keys and messages " +
+      "from this browser, and you log in again as a new device. It cannot be undone.";
+    const wipe = document.createElement("button");
+    wipe.type = "button";
+    wipe.textContent = "Clear this browser and start over";
+    wipe.addEventListener("click", () => {
+      wipe.disabled = true;
+      void (async () => {
+        await wipeEverything();
+        done();
+      })();
+    });
+    forgotten.append(summary, advice, wipe);
+    main.append(heading, text, form, error, forgotten);
+    screen.append(main);
+    input.focus();
+  });
+}
+
+/** Boot: take the device lock, unlock what is saved, restore a stored
+ * session, then render. */
 void (async () => {
   ensureSourceLink();
   await holdDeviceLock(renderOtherTabNotice);
+  if (await isLocked()) await renderUnlock();
   try {
     session = await CryptoSession.restore(window.location.origin);
   } catch (error) {

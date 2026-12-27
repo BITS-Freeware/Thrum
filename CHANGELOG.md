@@ -51,6 +51,12 @@ state saved by 0.2.x: start every client over with fresh state (see
   conversation, its members, and stored messages stay. Epochs count on in
   steps of 2^32 for each restart. Conversations have a `last_commit_by`, the
   sender of the last commit the server took.
+- A passphrase can encrypt what a client saves: its session, keys, messages,
+  and trust decisions (decision 0031). The CLI has `passphrase set`,
+  `passphrase remove`, and `login --protect`, and asks for the passphrase or
+  reads it with `--passphrase-file`. The web client has it on the Account
+  page and asks when the page loads. Nobody can recover a lost passphrase;
+  the device starts over.
 - An admin can make another member the admin (decision 0030). The CLI has
   `make-admin`, and the web client a button beside each member on the group's
   page, which asks for a confirmation. The former admin stays a member. The
@@ -97,6 +103,9 @@ state saved by 0.2.x: start every client over with fresh state (see
 
 ### Fixed
 
+- The web client keeps what is typed while the previous message is still being
+  sent. Before, it was erased once that message had gone out. A message that
+  could not be sent goes back into the field.
 - A request that reaches the server twice is one message or one change to the
   group, also when another change was taken in between (decision 0029, #76).
   Before, the second copy was refused, so the client sent the message again

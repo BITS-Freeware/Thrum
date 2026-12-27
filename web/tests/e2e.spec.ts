@@ -339,6 +339,43 @@ test("an add whose commit does not get through splits nobody off the group", asy
   for (const context of contexts) await context.close();
 });
 
+test("what is typed while a message is being sent is the next message", async ({ page }) => {
+  await register(page, "irma");
+  await page.getByRole("link", { name: "New chat" }).click();
+  await page.getByLabel("Members (comma-separated usernames)").fill("irma");
+  await page.getByLabel("Group name (optional)").fill("diary");
+  await page.getByRole("button", { name: "Create" }).click();
+  await expect(page.getByRole("heading", { name: "diary", exact: true })).toBeVisible();
+
+  // The server takes its time over the first message, and refuses the third.
+  let answer = () => {};
+  const held = new Promise<void>((resolve) => (answer = resolve));
+  let sends = 0;
+  await page.route("**/messages?epoch=*", async (route) => {
+    sends += 1;
+    if (sends === 1) await held;
+    if (sends === 3) await route.fulfill({ status: 429, json: { error: "queue_full" } });
+    else await route.continue();
+  });
+  const text = page.getByLabel("message text");
+  await send(page, "first");
+  await text.fill("second");
+  answer();
+  const listed = page.getByRole("listitem");
+  await expect(listed.filter({ hasText: "first" })).toBeVisible();
+  await expect(text).toHaveValue("second");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(listed.filter({ hasText: "second" })).toBeVisible();
+  await expect(text).toHaveValue("");
+
+  // What was not sent is there to be sent again.
+  await send(page, "third");
+  await expect(page.locator(".notice")).toBeVisible();
+  await expect(text).toHaveValue("third");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(listed.filter({ hasText: "third" })).toBeVisible();
+});
+
 test("a message overtaken by a change to the group is encrypted again", async ({ browser }) => {
   const contexts = await Promise.all([1, 2, 3].map(() => browser.newContext()));
   const [jane, kurt, lena] = await Promise.all(contexts.map((context) => context.newPage()));

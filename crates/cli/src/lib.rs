@@ -5,6 +5,7 @@ pub mod chat;
 pub mod display;
 pub mod files;
 pub mod lock;
+pub mod saved;
 pub mod session;
 pub mod store;
 pub mod tls;

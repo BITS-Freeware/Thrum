@@ -139,9 +139,16 @@ Has the device's local storage, not the server.
 - Sees whatever keys and message state the client keeps locally. The CLI
   writes its session, keys, history, attachments and exports readable by
   the owner only, so other accounts on a shared machine cannot read them,
-  and deleting the account removes them; there is no extra at-rest
-  encryption. *(mitigation for other local accounts: tested in the CLI
-  file-mode test; at-rest encryption is a documented limitation.)*
+  and deleting the account removes them. *(mitigation for other local
+  accounts: tested in the CLI file-mode test.)*
+- With a passphrase, sees only that Thrum is used, and how many records there
+  are and how large: both clients encrypt the session, keys, history, and
+  trust decisions with a key that Argon2id derives from it. They can guess
+  passphrases without a limit but the cost of each guess. A passphrase does
+  not cover attachments and exports a person saved, a device taken while
+  Thrum is open, or what the disk still holds from before it was set. It is
+  optional, and without one the previous point holds. *(mitigation: decision
+  0031; tested in the core, the CLI's passphrase test, and the browser.)*
 - Can be cut off from the future: revoking the device kills its session, and
   the next sync by a remaining member removes its MLS leaf (the server asks a
   connected member to sync at once), so a message sent
@@ -203,7 +210,7 @@ A legitimate member who misbehaves.
   cannot read traffic recorded earlier.
 - Key transparency: verifying that a fetched key package really belongs to
   the claimed account beyond the credential check above.
-- Encrypted-at-rest client storage, or secure erasure of local key material.
+- Secure erasure of local key material.
 - Protection against a compromised endpoint reading the screen or memory.
 
 Each out-of-scope item is a documented limitation, not an oversight; reopen

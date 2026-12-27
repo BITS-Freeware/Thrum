@@ -1,10 +1,13 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use thrum_cli::api::{Client, JoinRequest};
 use thrum_cli::chat::Chat;
+use thrum_cli::saved::{self, Protection};
 use thrum_cli::session::{self, Session};
 use thrum_cli::ws::{Received, RecvOptions, recv};
+use thrum_core::vault::Vault;
 
 /// Thrum command line client.
 #[derive(Parser)]
@@ -16,6 +19,10 @@ struct Cli {
     /// Where to keep the logged-in session between commands.
     #[arg(long, default_value = "thrum-state.json")]
     state_file: PathBuf,
+    /// Read this device's passphrase from a file (`-` for standard input)
+    /// instead of asking for it.
+    #[arg(long, value_name = "FILE")]
+    passphrase_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -38,6 +45,22 @@ enum Command {
         /// A name for this device, shown in the device list.
         #[arg(long, default_value = "cli")]
         label: String,
+        /// Ask for a new passphrase and encrypt what this device saves with
+        /// it from the start.
+        #[arg(long)]
+        protect: bool,
+        /// Read the new passphrase from a file (`-` for standard input).
+        #[arg(long, value_name = "FILE", requires = "protect")]
+        new_passphrase_file: Option<PathBuf>,
+    },
+    /// Encrypt what this device saves with a passphrase, or stop doing so.
+    ///
+    /// It covers the session, the keys, and the messages, but not files you
+    /// save with `fetch` or `export`. Every later command asks for the
+    /// passphrase. Nobody can recover a passphrase that is lost.
+    Passphrase {
+        #[command(subcommand)]
+        action: PassphraseAction,
     },
     /// Create a conversation with the given members; you become its admin.
     Create {
@@ -217,8 +240,67 @@ enum Command {
     },
 }
 
-fn load_session(state_file: &std::path::Path, base: &str) -> Result<Session, String> {
-    session::load_for_server(state_file, base)
+#[derive(Subcommand)]
+enum PassphraseAction {
+    /// Set a passphrase, or change the one there is.
+    Set {
+        /// Read the new passphrase from a file (`-` for standard input)
+        /// instead of asking for it.
+        #[arg(long, value_name = "FILE")]
+        new_passphrase_file: Option<PathBuf>,
+    },
+    /// Remove the passphrase and save everything unencrypted.
+    Remove,
+}
+
+/// The stored session, and the vault that everything else is saved with if
+/// the device has a passphrase.
+fn load_session(cli: &Cli, base: &str) -> Result<(Session, Protection), String> {
+    let protection = saved::unlock(&cli.state_file, || match &cli.passphrase_file {
+        Some(file) => read_passphrase(file),
+        None => ask("Passphrase for this device: "),
+    })?;
+    let session = session::load_for_server(&cli.state_file, base, &protection)?;
+    Ok((session, protection))
+}
+
+/// Open the device for a command that uses its keys or messages.
+fn open_chat(cli: &Cli, base: &str, client: Client) -> Result<Chat, String> {
+    let (session, protection) = load_session(cli, base)?;
+    Chat::open_with(client, session, &cli.state_file, protection)
+}
+
+fn ask(prompt: &str) -> Result<String, String> {
+    rpassword::prompt_password(prompt).map_err(|error| {
+        format!("cannot ask for a passphrase here ({error}); give it with --passphrase-file")
+    })
+}
+
+/// The first line of a file, or of standard input for `-`.
+fn read_passphrase(file: &Path) -> Result<String, String> {
+    let read = if file == Path::new("-") {
+        std::io::read_to_string(std::io::stdin())
+    } else {
+        std::fs::read_to_string(file)
+    };
+    let text = read.map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+    Ok(text.lines().next().unwrap_or_default().to_string())
+}
+
+/// A vault for a new passphrase, read from a file or asked for twice.
+fn new_vault(file: Option<&Path>) -> Result<Protection, String> {
+    let passphrase = match file {
+        Some(file) => read_passphrase(file)?,
+        None => {
+            let passphrase = ask("New passphrase for this device: ")?;
+            if ask("The same passphrase again: ")? != passphrase {
+                return Err("the two passphrases differ; nothing has changed".to_string());
+            }
+            passphrase
+        }
+    };
+    let vault = Vault::create(&passphrase).map_err(|error| error.to_string())?;
+    Ok(Some(Arc::new(vault)))
 }
 
 #[tokio::main]
@@ -248,10 +330,20 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             username,
             password,
             label,
+            protect,
+            new_passphrase_file,
         } => {
+            let protection = if *protect {
+                new_vault(new_passphrase_file.as_deref())?
+            } else {
+                None
+            };
+            // Before the server makes a device for it.
+            saved::check_free(&cli.state_file, &protection)?;
             let session = client.login(username, password, label).await?;
-            session::save(&cli.state_file, &session)?;
-            let chat = Chat::open(client.clone(), session.clone(), &cli.state_file)?;
+            session::save_with(&cli.state_file, &session, &protection)?;
+            let chat =
+                Chat::open_with(client.clone(), session.clone(), &cli.state_file, protection)?;
             chat.top_up_key_packages().await?;
             thrum_cli::outln!(
                 "logged in {} (device {})",
@@ -259,9 +351,29 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
                 session.device_id
             );
         }
+        Command::Passphrase { action } => {
+            let (_, current) = load_session(cli, base)?;
+            let new = match action {
+                PassphraseAction::Set {
+                    new_passphrase_file,
+                } => new_vault(new_passphrase_file.as_deref())?,
+                PassphraseAction::Remove if current.is_none() => {
+                    return Err("this device has no passphrase".to_string());
+                }
+                PassphraseAction::Remove => None,
+            };
+            saved::change(&cli.state_file, &current, &new)?;
+            thrum_cli::outln!(
+                "{}",
+                match (&current, &new) {
+                    (_, None) => "passphrase removed; this device's files are not encrypted now",
+                    (None, _) => "passphrase set; every command asks for it from now on",
+                    _ => "passphrase changed",
+                }
+            );
+        }
         Command::Create { members, name } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             let list = parse_member_list(members)?;
             let id = chat
                 .create_conversation(&list, name.as_deref().unwrap_or(""))
@@ -269,8 +381,7 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             thrum_cli::outln!("conversation {id}");
         }
         Command::Rename { conversation, name } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             chat.rename(conversation, name).await?;
             thrum_cli::outln!("renamed {conversation}");
         }
@@ -279,8 +390,7 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             text,
             reply_to,
         } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             let id = match reply_to {
                 Some(original) => chat.send_reply(conversation, original, text).await?,
                 None => chat.send_text(conversation, text).await?,
@@ -289,8 +399,7 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             note_if_alone(&chat, conversation);
         }
         Command::Edit { message, text } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             let (conversation, entry) = chat
                 .find_message(message)
                 .ok_or_else(|| format!("message {message} is not in this device's store"))?;
@@ -301,8 +410,7 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             thrum_cli::outln!("edited {message}");
         }
         Command::Delete { message } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             let (conversation, entry) = chat
                 .find_message(message)
                 .ok_or_else(|| format!("message {message} is not in this device's store"))?;
@@ -313,27 +421,23 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             thrum_cli::outln!("deleted {message}");
         }
         Command::Attach { conversation, file } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             let id = chat.send_attachment(conversation, file).await?;
             thrum_cli::outln!("sent {id}");
             note_if_alone(&chat, conversation);
         }
         Command::Fetch { message, out } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             let path = chat.fetch_attachment(message, out.as_deref()).await?;
             thrum_cli::outln!("saved {}", path.display());
         }
         Command::Read { conversation } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             let count = chat.send_read(conversation).await?;
             thrum_cli::outln!("sent read receipts for {count} message(s)");
         }
         Command::Recv { once, timeout } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             // Show what is already queued, then pull in new devices and
             // redeemed invitations before listening, so fresh devices get
             // their welcomes promptly. The queue goes first: planning roster
@@ -403,8 +507,7 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             conversation,
             members,
         } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             let list = parse_member_list(members)?;
             chat.add_members(conversation, &list).await?;
             thrum_cli::outln!("added {}", list.join(", "));
@@ -413,8 +516,7 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             conversation,
             member,
         } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             chat.remove_member(conversation, member).await?;
             thrum_cli::outln!("removed {member}");
         }
@@ -422,15 +524,14 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             conversation,
             member,
         } => {
-            let session = load_session(&cli.state_file, base)?;
+            let session = load_session(cli, base)?.0;
             client
                 .hand_over(&session.token, conversation, member)
                 .await?;
             thrum_cli::outln!("{member} is now the admin of {conversation}");
         }
         Command::Invite { conversation } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             let token = chat.create_invite(conversation).await?;
             thrum_cli::outln!("invite {token}");
         }
@@ -438,28 +539,25 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             conversation,
             token,
         } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             chat.revoke_invite(conversation, token).await?;
             thrum_cli::outln!("revoked");
         }
         Command::Join { token } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             let conversation = chat.join(token).await?;
             thrum_cli::outln!(
                 "joined conversation {conversation} on the server; run `recv` to catch up"
             );
         }
         Command::Restart { conversation } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             let report = chat.restart(conversation).await?;
             thrum_cli::outln!("restarted {conversation}");
             report_lines(&report);
         }
         Command::Requests => {
-            let session = load_session(&cli.state_file, base)?;
+            let session = load_session(cli, base)?.0;
             let requests = client.requests(&session.token).await?;
             if requests.is_empty() {
                 thrum_cli::outln!("no requests");
@@ -469,55 +567,51 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             }
         }
         Command::Accept { conversation } => {
-            let session = load_session(&cli.state_file, base)?;
+            let session = load_session(cli, base)?.0;
             client.accept_request(&session.token, conversation).await?;
             thrum_cli::outln!("accepted {conversation}; run `recv` to catch up");
         }
         Command::Decline { conversation } => {
-            let session = load_session(&cli.state_file, base)?;
+            let session = load_session(cli, base)?.0;
             client.decline_request(&session.token, conversation).await?;
             thrum_cli::outln!("declined {conversation}");
         }
         Command::Block { user } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             chat.block(user).await?;
             thrum_cli::outln!("blocked {user}");
         }
         Command::Unblock { user } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             chat.unblock(user).await?;
             thrum_cli::outln!("unblocked {user}");
         }
         Command::Blocks => {
-            let session = load_session(&cli.state_file, base)?;
+            let session = load_session(cli, base)?.0;
             for name in client.blocks(&session.token).await? {
                 thrum_cli::outln!("{}", thrum_cli::display::clean(&name));
             }
         }
         Command::Sync => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             let report = chat.sync().await?;
             report_lines(&report);
             thrum_cli::outln!("synced");
         }
         Command::Trust { device } => {
-            let session = load_session(&cli.state_file, base)?;
-            let chat = Chat::open(client, session, &cli.state_file)?;
+            let chat = open_chat(cli, base, client)?;
             chat.trust_device(device)?;
             let report = chat.sync().await?;
             report_lines(&report);
             thrum_cli::outln!("trusted {device}");
         }
         Command::RevokeDevice { device } => {
-            let session = load_session(&cli.state_file, base)?;
+            let session = load_session(cli, base)?.0;
             client.revoke_device(&session.token, device).await?;
             thrum_cli::outln!("revoked {device}");
         }
         Command::Whoami => {
-            let session = load_session(&cli.state_file, base)?;
+            let session = load_session(cli, base)?.0;
             thrum_cli::outln!(
                 "{} on {} (device {})",
                 session.username,
@@ -526,7 +620,7 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             );
         }
         Command::Export { out } => {
-            let session = load_session(&cli.state_file, base)?;
+            let session = load_session(cli, base)?.0;
             let document = client.export_account(&session.token).await?;
             let text = serde_json::to_string_pretty(&document).unwrap();
             thrum_core::mls::write_private_file(out, text.as_bytes())
@@ -546,7 +640,7 @@ async fn run(cli: &Cli, base: &str) -> Result<(), String> {
             if !yes {
                 return Err("refusing to delete account; use --yes to confirm".to_string());
             }
-            let session = load_session(&cli.state_file, base)?;
+            let session = load_session(cli, base)?.0;
             client.delete_account(&session.token, password).await?;
             // The token is dead; the keys, history and attachments go too.
             let removed = thrum_cli::chat::forget_device(&cli.state_file)?;

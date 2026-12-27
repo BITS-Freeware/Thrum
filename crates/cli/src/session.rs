@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use thrum_core::vault::{read_file, write_file};
+
+use crate::saved::{Protection, SESSION, cannot};
 
 /// One logged-in device on one server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,22 +17,36 @@ pub struct Session {
 
 /// Load the session from `path`.
 pub fn load(path: &Path) -> Result<Session, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    serde_json::from_str(&text).map_err(|error| format!("corrupt state file: {error}"))
+    load_with(path, &None)
+}
+
+/// [`load`] for a device whose passphrase may have been unlocked.
+pub fn load_with(path: &Path, protection: &Protection) -> Result<Session, String> {
+    let bytes = read_file(path, SESSION, protection.as_deref())
+        .map_err(|error| cannot("read", path, error))?;
+    serde_json::from_slice(&bytes).map_err(|error| format!("corrupt state file: {error}"))
 }
 
 /// Save the session to `path`, readable by the owner only: it holds the
 /// device's bearer token.
 pub fn save(path: &Path, session: &Session) -> Result<(), String> {
+    save_with(path, session, &None)
+}
+
+/// [`save`], encrypted if the device has a passphrase.
+pub fn save_with(path: &Path, session: &Session, protection: &Protection) -> Result<(), String> {
     let text = serde_json::to_string_pretty(session).expect("session serializes");
-    thrum_core::mls::write_private_file(path, text.as_bytes())
+    write_file(path, SESSION, text.as_bytes(), protection.as_deref())
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
 /// Load the session and require it to belong to `server`.
-pub fn load_for_server(path: &Path, server: &str) -> Result<Session, String> {
-    let session = load(path)?;
+pub fn load_for_server(
+    path: &Path,
+    server: &str,
+    protection: &Protection,
+) -> Result<Session, String> {
+    let session = load_with(path, protection)?;
     if session.server != server {
         return Err(format!(
             "state file belongs to {}, not {server}; log in again",

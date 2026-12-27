@@ -129,6 +129,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.3.2",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -366,6 +367,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -834,6 +836,7 @@ dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -3135,6 +3138,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpassword"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31faf93cc417e2ac862450bc241c6ec2453ad2e35cf3a6721e5fd5617ef6de8f"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fb768b4677f3225ac2d5817e9402bcac0e377ddb2c709013ff1e9728aa46c03"
+dependencies = [
+ "libc",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3876,6 +3900,7 @@ dependencies = [
  "rand 0.10.5",
  "rcgen",
  "reqwest",
+ "rpassword",
  "rustls",
  "serde",
  "serde_json",
@@ -3887,6 +3912,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "url",
  "webpki-roots 1.0.12",
+ "zeroize",
 ]
 
 [[package]]
@@ -3894,8 +3920,10 @@ name = "thrum-core"
 version = "0.2.2"
 dependencies = [
  "aes-gcm",
+ "argon2",
  "base64 0.23.1",
  "getrandom 0.4.4",
+ "hmac",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",

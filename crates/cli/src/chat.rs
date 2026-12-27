@@ -13,11 +13,12 @@ use thrum_core::envelope::{
     AppMessage, Envelope, Kind, MESSAGE_MAX_BYTES, Outgoing, decode_envelope,
 };
 use thrum_core::membership::ServerRoster;
-use thrum_core::mls::{DeviceCrypto, Incoming, split_identity};
+use thrum_core::mls::{DeviceCrypto, Incoming, STATE_FILE, split_identity};
 use thrum_core::roster::{MAX_REJOINED, RosterAction, departed_members, plan_rejoins, plan_roster};
 
 use crate::api::{Client, JoinRequest};
 use crate::lock::DeviceLock;
+use crate::saved::Protection;
 use crate::session::Session;
 use crate::store::{AttachmentMeta, Store};
 
@@ -71,6 +72,7 @@ pub struct Chat {
     /// [`Chat::envelope_bytes`]).
     spent_blobs: Mutex<HashSet<String>>,
     /// Held while this process uses the device, so no other one does.
+    protection: Protection,
     _lock: DeviceLock,
 }
 
@@ -115,13 +117,26 @@ impl Chat {
     /// Waits for any other process that has the same device open, so one
     /// device never runs twice at once.
     pub fn open(client: Client, session: Session, state_file: &Path) -> Result<Self, String> {
+        Self::open_with(client, session, state_file, None)
+    }
+
+    /// [`Chat::open`] for a device whose passphrase may have been unlocked
+    /// (see [`crate::saved`]).
+    pub fn open_with(
+        client: Client,
+        session: Session,
+        state_file: &Path,
+        protection: Protection,
+    ) -> Result<Self, String> {
         let lock = DeviceLock::acquire(state_file, crate::lock::WAIT)?;
+        crate::saved::settle(state_file)?;
+        let vault = protection.as_deref();
         let mls_dir = state_file_mls_dir(state_file);
         // The two-file layout of early versions counts as saved state too,
         // so it is refused rather than silently replaced by new keys.
-        let saved = mls_dir.join("state.json").exists() || mls_dir.join("identity.json").exists();
+        let saved = mls_dir.join(STATE_FILE).exists() || mls_dir.join("identity.json").exists();
         let crypto = if saved {
-            let crypto = DeviceCrypto::load(&mls_dir).map_err(|error| match error {
+            let crypto = DeviceCrypto::load_with(&mls_dir, vault).map_err(|error| match error {
                 // Decision 0023: state from before the hybrid suite is not
                 // converted. Say exactly what to remove.
                 thrum_core::mls::MlsError::OldState => format!(
@@ -149,7 +164,9 @@ impl Chat {
         } else {
             let crypto =
                 DeviceCrypto::generate(format!("{}#{}", session.username, session.device_id));
-            crypto.save(&mls_dir).map_err(|error| error.to_string())?;
+            crypto
+                .save_with(&mls_dir, vault)
+                .map_err(|error| error.to_string())?;
             crypto
         };
         Ok(Self {
@@ -158,10 +175,11 @@ impl Chat {
             crypto,
             mls_dir,
             attachments_dir: state_file_attachments_dir(state_file),
-            store: Mutex::new(Store::load(state_file)?),
+            store: Mutex::new(Store::load_with(state_file, &protection)?),
             rosters: Mutex::new(HashMap::new()),
             early: Mutex::new(HashMap::new()),
             spent_blobs: Mutex::new(HashSet::new()),
+            protection,
             _lock: lock,
         })
     }
@@ -241,7 +259,7 @@ impl Chat {
     /// Persist the MLS state after any group operation.
     fn persist(&self) -> Result<(), String> {
         self.crypto
-            .save(&self.mls_dir)
+            .save_with(&self.mls_dir, self.protection.as_deref())
             .map_err(|error| error.to_string())
     }
 
@@ -1742,12 +1760,14 @@ fn roster_note(before: &[String], after: &[String]) -> String {
 /// was not there is skipped.
 pub fn forget_device(state_file: &Path) -> Result<Vec<PathBuf>, String> {
     let mut removed = Vec::new();
-    for path in [
+    let mut paths = vec![
         state_file.to_path_buf(),
         crate::store::store_path(state_file),
         state_file_mls_dir(state_file),
         state_file_attachments_dir(state_file),
-    ] {
+    ];
+    paths.extend(crate::saved::leftovers(state_file));
+    for path in paths {
         let result = if path.is_dir() {
             std::fs::remove_dir_all(&path)
         } else {
@@ -1763,7 +1783,7 @@ pub fn forget_device(state_file: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// The MLS state directory for a state file: `<state-file>.mls/`.
-fn state_file_mls_dir(state_file: &Path) -> PathBuf {
+pub(crate) fn state_file_mls_dir(state_file: &Path) -> PathBuf {
     let mut name = state_file.as_os_str().to_os_string();
     name.push(".mls");
     PathBuf::from(name)

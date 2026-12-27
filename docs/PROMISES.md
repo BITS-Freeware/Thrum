@@ -504,6 +504,20 @@ is withdrawn, the entry stays with the reason.
 - **Could break under**: concurrent uploads at the quota boundary; the day
   rolling over during an upload.
 
+### P44. With a passphrase, nothing a client saves can be read without it
+
+- **Source**: decision 0031; docs/threat-model.md, stolen device.
+- **Checked by**: `thrum-core` `vault::tests::*` (only the passphrase opens a
+  record, and only under its own name); `thrum-cli`
+  `saved::tests::a_crash_leaves_every_file_old_or_every_file_new` and
+  `a_passphrase_is_set_changed_and_removed`; `passphrase::*`, which looks for
+  the token, the keys, the conversation, and message texts in every file; the
+  web e2e tests "a passphrase encrypts what the browser saves, and is asked
+  for after a reload", which does so in the browser's database, and "a
+  forgotten passphrase means starting over as a new device".
+- **Could break under**: a new file or record that a client saves without the
+  vault; a log or a temporary file that holds what is encrypted elsewhere.
+
 ## Deployment and web client
 
 ### P34. Out of the box the server listens on loopback only and warns otherwise
@@ -599,8 +613,10 @@ that each limit is no wider than stated.
   sight; key transparency is out of scope (docs/threat-model.md:44-47).
 - **L4.** TLS is an operator's job and not enforced in code
   (docs/threat-model.md:57-62).
-- **L5.** Client state is not encrypted at rest (docs/threat-model.md:80-82;
-  decision 0006 choice 9).
+- **L5.** Client state is encrypted at rest only if the person sets a
+  passphrase (P44). Even then, attachments and exports they saved, a device
+  taken while Thrum is open, and remains on the disk from before are not
+  covered (docs/threat-model.md, stolen device; decision 0031).
 - **L6.** Withdrawn: someone new is asked before they are added (P42, #17).
   What remains is that a stranger can make a request appear, with their
   username in it (decision 0026, Consequences).
