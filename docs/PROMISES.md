@@ -276,16 +276,22 @@ is withdrawn, the entry stays with the reason.
   a member removed while their WebSocket is open; catch-up delivery after
   removal.
 
-### P21. Only the admin can add, remove, rename, and mint or revoke invites
+### P21. Only the admin can add, remove, rename, mint or revoke invites, and hand the role over
 
-- **Source**: decision 0007 choice 1.
+- **Source**: decision 0007 choice 1; decision 0030.
 - **Checked by**: `thrum-server` `groups::rename_is_admin_only`,
   `members::only_the_admin_can_add_members`,
   `groups::only_the_admin_can_remove_members_and_revoke_invites`. A member
   who is not the admin gets 403; a non-member gets the 404 of a
-  conversation that does not exist.
+  conversation that does not exist. `handover` covers the role moving to
+  another member: all of these and the restart then belong to the new admin,
+  requests of the former one that are under way are refused, and their invites
+  and unanswered requests end. `thrum-cli` `handover` and the web e2e test "an
+  admin hands a group over, and the new admin runs it" do the same with the
+  clients.
 - **Could break under**: ownership transfer on account deletion (decision
-  0010) leaving the wrong admin or none.
+  0010) leaving the wrong admin or none; a new admin-only change that does not
+  check for the admin while it holds the conversation.
 
 ### P22. Invites expire and stop at their use limit, and revoking an unknown token looks the same as revoking a real one
 

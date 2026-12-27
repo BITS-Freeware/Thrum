@@ -313,6 +313,15 @@ export class Api {
     );
   }
 
+  /** Make another member the admin, who alone can give the role back. */
+  async handOver(conversationId: string, username: string): Promise<void> {
+    await this.expectOk(
+      await this.call("PUT", `/v1/conversations/${encodeURIComponent(conversationId)}/admin`, {
+        json: { username },
+      }),
+    );
+  }
+
   /** The requests to join a conversation that wait for the caller. */
   async requests(): Promise<JoinRequest[]> {
     return await this.expectJson<JoinRequest[]>(await this.call("GET", "/v1/requests"));

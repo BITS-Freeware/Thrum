@@ -159,7 +159,8 @@ nothing of the conversation to them. Two people who share a
 conversation that one of them runs are not new to each other (decision
 0026).
 
-New invites expire after 7 days and can be redeemed once. A create
+New invites expire after 7 days, can be redeemed once, and end when the
+conversation gets another admin. A create
 request can set `ttl_seconds` or `max_uses` to `0` for no expiry or
 unlimited redemptions. Invites created before 0.2.0 stay unlimited.
 

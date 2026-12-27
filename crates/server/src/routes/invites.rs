@@ -18,7 +18,8 @@ use serde_json::json;
 use crate::auth;
 use crate::error::ApiError;
 use crate::routes::conversations::{
-    blocked_among, conversation_info, group_too_large, lock_conversation, require_admin,
+    blocked_among, conversation_info, group_too_large, lock_as_admin, lock_conversation,
+    require_admin,
 };
 use crate::routes::requests;
 use crate::state::AppState;
@@ -77,6 +78,8 @@ pub async fn create(
     let expires_at = (spec.ttl_seconds > 0).then_some(now.saturating_add(spec.ttl_seconds));
     let max_uses = (spec.max_uses > 0).then_some(spec.max_uses);
     let token = auth::new_session_token();
+    let mut tx = state.db.begin().await?;
+    lock_as_admin(&mut tx, &conversation_id, authed.user_id).await?;
     sqlx::query(
         "INSERT INTO invites
             (id, conversation_id, token_hash, created_by, created_at, expires_at, max_uses, use_count)
@@ -89,10 +92,11 @@ pub async fn create(
     .bind(now)
     .bind(expires_at)
     .bind(max_uses)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     // The conversation cannot go before its admin does.
     .map_err(|error| ApiError::if_gone(error, ApiError::signed_out()))?;
+    tx.commit().await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "token": token, "expires_at": expires_at, "max_uses": max_uses })),
@@ -113,6 +117,8 @@ pub async fn revoke(
     let token = body.token;
     let authed = auth::authenticate(&state, &headers).await?;
     require_admin(&state, &conversation_id, authed.user_id).await?;
+    let mut tx = state.db.begin().await?;
+    lock_as_admin(&mut tx, &conversation_id, authed.user_id).await?;
     sqlx::query(
         "UPDATE invites SET revoked_at = $1
          WHERE conversation_id = $2 AND token_hash = $3 AND revoked_at IS NULL",
@@ -120,8 +126,9 @@ pub async fn revoke(
     .bind(crate::accounts::now())
     .bind(&conversation_id)
     .bind(auth::token_hash(&token))
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

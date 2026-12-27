@@ -125,11 +125,14 @@ pub async fn rename(
     let authed = auth::authenticate(&state, &headers).await?;
     let name = validate_name(&body.name)?;
     require_admin(&state, &conversation_id, authed.user_id).await?;
+    let mut tx = state.db.begin().await?;
+    lock_as_admin(&mut tx, &conversation_id, authed.user_id).await?;
     sqlx::query("UPDATE conversations SET name = $1 WHERE id = $2")
         .bind(&name)
         .bind(&conversation_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(Json(
         conversation_info(&state, &conversation_id, authed.user_id).await?,
     ))
@@ -355,18 +358,44 @@ pub(crate) async fn lock_conversation(
     )
 }
 
+/// [`lock_conversation`] for a change only the admin may make, with the
+/// answers of [`require_admin`]. The admin can change until the lock is held
+/// (decision 0030), so whatever makes such a change asks here.
+pub(crate) async fn lock_as_admin(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    conversation_id: &str,
+    user_id: i64,
+) -> Result<(), ApiError> {
+    if !lock_conversation(tx, conversation_id).await? {
+        return Err(ApiError::not_found());
+    }
+    check_admin(tx, conversation_id, user_id).await
+}
+
 /// Fail unless `user_id` is the conversation's admin: 403 for a member who
 /// is not the admin, and 404 for anyone else, as for a conversation that
 /// does not exist, so a non-member cannot confirm that an id is real.
+///
+/// This turns others away before any lock is taken. It holds nothing: the
+/// change itself starts with [`lock_as_admin`].
 pub(crate) async fn require_admin(
     state: &AppState,
+    conversation_id: &str,
+    user_id: i64,
+) -> Result<(), ApiError> {
+    let mut conn = state.db.acquire().await?;
+    check_admin(&mut conn, conversation_id, user_id).await
+}
+
+async fn check_admin(
+    conn: &mut sqlx::AnyConnection,
     conversation_id: &str,
     user_id: i64,
 ) -> Result<(), ApiError> {
     let owner =
         sqlx::query_as::<_, (i64,)>("SELECT owner_user_id FROM conversations WHERE id = $1")
             .bind(conversation_id)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *conn)
             .await?
             .map(|(owner,)| owner);
     match owner {
@@ -377,7 +406,7 @@ pub(crate) async fn require_admin(
             )
             .bind(conversation_id)
             .bind(user_id)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *conn)
             .await?;
             if member.is_some() {
                 Err(ApiError::forbidden("not_admin"))

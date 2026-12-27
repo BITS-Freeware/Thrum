@@ -22,6 +22,9 @@ const screen = document.getElementById("screen") as HTMLElement;
 let session: CryptoSession | null = null;
 let live: LiveConnection | null = null;
 let connected = false;
+/** The member an admin is about to hand a conversation to, until they
+ * confirm. Kept here so that a live re-render does not take it back. */
+let successor: { conversationId: string; member: string } | null = null;
 /** Unsent composer text per conversation, so live re-renders keep it. */
 const drafts: Record<string, string> = {};
 
@@ -102,6 +105,7 @@ function render(): Promise<void> {
 }
 
 window.addEventListener("hashchange", () => {
+  successor = null;
   void render();
 });
 
@@ -116,6 +120,7 @@ function errorText(error: unknown): string {
     if (error.code === "too_large") return "That file is over this server's size limit.";
     if (error.code === "quota_exceeded") return "Daily upload quota reached on this server.";
     if (error.code === "not_admin") return "Only the group's admin can do that.";
+    if (error.code === "not_a_member") return "They are not in this conversation any more.";
     if (error.code === "blocked") return "You have blocked them, or they have blocked you.";
     if (error.code === "too_many_requests_waiting") {
       return "Too many people you asked have not answered yet. Wait for them, or take a request back on the group's page.";
@@ -723,6 +728,9 @@ async function renderGroup(conversationId: string): Promise<void> {
     item.append(text);
     if (isAdmin(conversation) && member !== session?.current?.username) {
       item.append(
+        actionButton("Make admin", `make ${clean(member)} the admin`, async () => {
+          successor = { conversationId, member };
+        }),
         actionButton("Remove", `remove ${clean(member)}`, () =>
           session!.removeMember(conversationId, member),
         ),
@@ -743,6 +751,13 @@ async function renderGroup(conversationId: string): Promise<void> {
     memberList.append(item);
   }
   main.append(heading, memberList);
+  if (
+    successor?.conversationId === conversationId &&
+    isAdmin(conversation) &&
+    conversation.members.includes(successor.member)
+  ) {
+    main.append(handOverSection(conversationId, successor.member));
+  }
   if (!session?.hasGroup(conversationId)) main.append(restartSection(conversation));
 
   const addForm = document.createElement("form");
@@ -816,6 +831,31 @@ async function renderGroup(conversationId: string): Promise<void> {
 
 function isAdmin(conversation: StoredConversation): boolean {
   return !!conversation.admin && conversation.admin === session?.current?.username;
+}
+
+/** Ask before the role is given away: only the new admin can undo it. */
+function handOverSection(conversationId: string, member: string): HTMLElement {
+  const section = document.createElement("section");
+  const heading = document.createElement("h2");
+  heading.textContent = `Make ${clean(member)} the admin?`;
+  const text = document.createElement("p");
+  text.className = "hint";
+  text.textContent =
+    "You stay a member, and only they can give the role back. Invite links stop working, and " +
+    "people who have not answered your request to join are no longer asked.";
+  const actions = document.createElement("div");
+  actions.className = "actions";
+  actions.append(
+    actionButton("Hand over", `hand over to ${clean(member)}`, async () => {
+      await session!.handOver(conversationId, member);
+      successor = null;
+    }),
+    actionButton("Cancel", "keep the admin role", async () => {
+      successor = null;
+    }),
+  );
+  section.append(heading, text, actions);
+  return section;
 }
 
 /** What to do when nobody lets this device into the group (decision 0027). */

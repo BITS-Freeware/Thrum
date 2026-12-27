@@ -51,6 +51,12 @@ state saved by 0.2.x: start every client over with fresh state (see
   conversation, its members, and stored messages stay. Epochs count on in
   steps of 2^32 for each restart. Conversations have a `last_commit_by`, the
   sender of the last commit the server took.
+- An admin can make another member the admin (decision 0030). The CLI has
+  `make-admin`, and the web client a button beside each member on the group's
+  page, which asks for a confirmation. The former admin stays a member. The
+  conversation's invites and unanswered requests end, and requests the former
+  admin has under way are refused. New route:
+  `PUT /v1/conversations/{conversation_id}/admin`.
 - The web client lets an admin remove a member on the group's page.
 - The web client has an Account page, reached from Devices, where people
   download the data the server holds about them and delete their account

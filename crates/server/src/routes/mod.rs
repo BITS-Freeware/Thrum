@@ -14,7 +14,7 @@ pub mod ws;
 use axum::Json;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use serde_json::json;
 
 use crate::state::AppState;
@@ -67,6 +67,10 @@ pub fn routes(state: AppState) -> Router {
         .route(
             "/v1/conversations/{conversation_id}/members/{username}",
             delete(members::remove_member),
+        )
+        .route(
+            "/v1/conversations/{conversation_id}/admin",
+            put(members::hand_over),
         )
         .route(
             "/v1/conversations",
