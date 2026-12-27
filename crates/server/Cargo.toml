@@ -13,7 +13,7 @@ name = "thrum-server"
 path = "src/main.rs"
 
 [dependencies]
-argon2.workspace = true
+argon2 = { workspace = true, features = ["default"] }
 async-trait = "0.1"
 axum.workspace = true
 futures-util.workspace = true

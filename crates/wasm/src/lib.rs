@@ -14,6 +14,7 @@ use thrum_core::envelope::AppMessage;
 use thrum_core::membership::ServerRoster;
 use thrum_core::mls::{DeviceCrypto, Incoming};
 use thrum_core::protocol::{decode_payload, encode_payload};
+use thrum_core::vault::{self, VaultError};
 use wasm_bindgen::prelude::*;
 
 /// Turn a JS byte array into a plain `Vec<u8>`.
@@ -719,4 +720,63 @@ pub fn validate_user_name(raw: &str) -> Result<String, JsValue> {
 
 fn js_error<E: std::fmt::Display>(error: E) -> JsValue {
     JsValue::from_str(&error.to_string())
+}
+
+/// The shortest passphrase [`Vault::create`] takes, in characters.
+#[wasm_bindgen(js_name = minPassphraseChars)]
+pub fn min_passphrase_chars() -> usize {
+    vault::MIN_PASSPHRASE_CHARS
+}
+
+/// The keys of a passphrase that encrypts what this browser saves (decision
+/// 0031).
+#[wasm_bindgen]
+pub struct Vault {
+    inner: vault::Vault,
+}
+
+#[wasm_bindgen]
+impl Vault {
+    /// Fresh keys for a new passphrase.
+    pub fn create(passphrase: &str) -> Result<Vault, JsValue> {
+        let inner = vault::Vault::create(passphrase).map_err(vault_error)?;
+        Ok(Self { inner })
+    }
+
+    /// The keys that `header` was saved for. Fails with a
+    /// `WrongPassphraseError` when the passphrase is another.
+    pub fn unlock(header: &str, passphrase: &str) -> Result<Vault, JsValue> {
+        let inner = vault::Vault::unlock(header, passphrase).map_err(vault_error)?;
+        Ok(Self { inner })
+    }
+
+    /// What to save, in the clear, to unlock this vault again.
+    #[wasm_bindgen(getter)]
+    pub fn header(&self) -> String {
+        self.inner.header().to_string()
+    }
+
+    /// Encrypt a text as the record `name`.
+    pub fn seal(&self, name: &str, text: &str) -> Uint8Array {
+        array(&self.inner.seal(name, text.as_bytes()))
+    }
+
+    /// Decrypt what `seal` made for the record `name`.
+    pub fn open(&self, name: &str, sealed: Uint8Array) -> Result<String, JsValue> {
+        let text = self.inner.open(name, &bytes(sealed)).map_err(vault_error)?;
+        String::from_utf8(text).map_err(|_| vault_error(VaultError::Damaged))
+    }
+
+    /// A stand-in for `name` that says nothing about it, to find a record by.
+    pub fn tag(&self, name: &str) -> String {
+        self.inner.tag(name)
+    }
+}
+
+fn vault_error(error: VaultError) -> JsValue {
+    let js = js_sys::Error::new(&error.to_string());
+    if matches!(error, VaultError::WrongPassphrase) {
+        js.set_name("WrongPassphraseError");
+    }
+    js.into()
 }

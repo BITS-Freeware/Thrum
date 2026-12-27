@@ -10,7 +10,9 @@ description = "Thrum core: protocol types and client logic shared by all clients
 
 [dependencies]
 aes-gcm = { version = "0.11", features = ["zeroize"] }
+argon2 = { workspace = true, features = ["alloc", "zeroize"] }
 base64.workspace = true
+hmac = { version = "0.13", features = ["zeroize"] }
 # Exact versions: the hybrid ciphersuite's code point is provisional
 # (decision 0023), so a dependency update must not change it unnoticed.
 #

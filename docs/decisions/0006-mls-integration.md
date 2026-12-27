@@ -64,6 +64,8 @@ decision here is how Thrum uses it, not which library to use.
    directory with restrictive permissions, unencrypted. Encrypting it at rest
    (device unlock passphrase) is future work; the stolen-device adversary is
    documented in the threat model as a limitation.
+   *(Decision 0031: a passphrase can encrypt it, and everything else a client
+   saves.)*
 
 ## Consequences
 

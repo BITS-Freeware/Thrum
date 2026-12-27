@@ -11,6 +11,7 @@ pub mod mls;
 pub mod protocol;
 pub mod roster;
 pub mod text;
+pub mod vault;
 
 /// Errors returned by core operations.
 #[derive(Debug, Clone, PartialEq, Eq)]

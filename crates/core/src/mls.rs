@@ -14,6 +14,8 @@ use std::path::Path;
 
 use crate::membership::{CommitChanges, Leaf, ServerRoster, check_commit, check_welcome};
 use crate::protocol::{EPOCHS_PER_RESTART, restart_epoch};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::vault::{Vault, VaultError};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
@@ -69,6 +71,8 @@ pub enum MlsError {
     /// A key package or welcome of a ciphersuite other than [`CIPHERSUITE`]
     /// (its code point).
     WrongCiphersuite(u16),
+    /// The saved state is encrypted and could not be opened (decision 0031).
+    Vault(crate::vault::VaultError),
     /// Saved device state from a Thrum version before the hybrid suite.
     /// Nothing converts it (decision 0023): the device has to start over
     /// with fresh state.
@@ -83,6 +87,7 @@ impl std::fmt::Display for MlsError {
             MlsError::UnknownMember => write!(f, "member not found in the group"),
             MlsError::BadIdentity => write!(f, "identity is not username#device-id"),
             MlsError::Io(error) => write!(f, "MLS state I/O: {error}"),
+            MlsError::Vault(error) => write!(f, "cannot read the MLS state: {error}"),
             MlsError::Refused(message) => write!(f, "MLS error: {message}"),
             MlsError::WrongCiphersuite(code) => write!(
                 f,
@@ -425,13 +430,21 @@ impl DeviceCrypto {
     /// Save the key store and identity to a directory (0700/0600 on unix).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self, dir: &Path) -> Result<(), MlsError> {
+        self.save_with(dir, None)
+    }
+
+    /// [`DeviceCrypto::save`], encrypted if there is a vault.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_with(&self, dir: &Path, vault: Option<&Vault>) -> Result<(), MlsError> {
         std::fs::create_dir_all(dir).map_err(MlsError::Io)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
-        write_private(&dir.join("state.json"), self.to_json()?.as_bytes())
+        let json = zeroize::Zeroizing::new(self.to_json()?);
+        crate::vault::write_file(&dir.join(STATE_FILE), STATE_NAME, json.as_bytes(), vault)
+            .map_err(MlsError::Io)
     }
 
     /// Load the key store and identity from a directory's `state.json`.
@@ -440,13 +453,28 @@ impl DeviceCrypto {
     /// [`MlsError::OldState`], as does an old `state.json`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load(dir: &Path) -> Result<Self, MlsError> {
-        let state_path = dir.join("state.json");
+        Self::load_with(dir, None)
+    }
+
+    /// [`DeviceCrypto::load`] of a state saved with the same vault, or with
+    /// none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_with(dir: &Path, vault: Option<&Vault>) -> Result<Self, MlsError> {
+        let state_path = dir.join(STATE_FILE);
         if !state_path.exists() && dir.join("identity.json").exists() {
             return Err(MlsError::OldState);
         }
-        let json = read_private(&state_path)?;
-        let text = String::from_utf8(json).map_err(|_| MlsError::Other("bad state json".into()))?;
-        Self::from_json(&text)
+        let json =
+            crate::vault::read_file(&state_path, STATE_NAME, vault).map_err(
+                |error| match error {
+                    VaultError::Io(error) => MlsError::Io(error),
+                    error => MlsError::Vault(error),
+                },
+            )?;
+        let json = zeroize::Zeroizing::new(json);
+        let text =
+            std::str::from_utf8(&json).map_err(|_| MlsError::Other("bad state json".into()))?;
+        Self::from_json(text)
     }
 
     /// Validate a fetched key package and return the credential identity it
@@ -1289,11 +1317,12 @@ fn join_config() -> MlsGroupJoinConfig {
 /// yet processed the latest commit still reaches every member.
 const MAX_PAST_EPOCHS: usize = 10;
 
-/// Write bytes with 0600 permissions on unix.
+/// The file in a device's state directory that holds all of it.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), MlsError> {
-    write_private_file(path, bytes).map_err(MlsError::Io)
-}
+pub const STATE_FILE: &str = "state.json";
+/// The name the state is sealed as when it is encrypted (decision 0031).
+#[cfg(not(target_arch = "wasm32"))]
+pub const STATE_NAME: &str = "mls";
 
 /// Replace `path` with `bytes` so that a crash, power loss or full disk
 /// leaves either the old file or the new one, never a truncated mix. The
@@ -1325,14 +1354,8 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&temp, path)?;
-        if let Some(parent) = path.parent()
-            && let Ok(dir) = std::fs::File::open(if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            })
-        {
-            let _ = dir.sync_all();
+        if let Some(parent) = path.parent() {
+            sync_dir(parent);
         }
         Ok(())
     })();
@@ -1342,10 +1365,17 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// Read bytes from a state file.
+/// Put the names in a directory on disk, where the system can do that.
 #[cfg(not(target_arch = "wasm32"))]
-fn read_private(path: &Path) -> Result<Vec<u8>, MlsError> {
-    std::fs::read(path).map_err(MlsError::Io)
+pub fn sync_dir(dir: &Path) {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    if let Ok(dir) = std::fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
 }
 
 /// Standard base64 without padding tricks; just the standard engine.

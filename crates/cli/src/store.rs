@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use thrum_core::vault::{VaultError, read_file, write_file};
+
+use crate::saved::{MESSAGES, Protection, cannot};
 
 /// What a recipient device needs to fetch and decrypt one attachment.
 /// Key and nonce travel here from inside the encrypted MLS message; the
@@ -60,6 +63,8 @@ pub struct Store {
     pinned_keys: BTreeMap<String, String>,
     #[serde(skip)]
     path: Option<PathBuf>,
+    #[serde(skip)]
+    protection: Protection,
 }
 
 impl Store {
@@ -74,8 +79,13 @@ impl Store {
     /// is: starting empty would silently forget which devices this user
     /// trusts, and the next save would overwrite the evidence.
     pub fn load(state_file: &Path) -> Result<Self, String> {
+        Self::load_with(state_file, &None)
+    }
+
+    /// [`Store::load`] for a device whose passphrase may have been unlocked.
+    pub fn load_with(state_file: &Path, protection: &Protection) -> Result<Self, String> {
         let path = store_path(state_file);
-        match std::fs::read(&path) {
+        match read_file(&path, MESSAGES, protection.as_deref()) {
             Ok(bytes) => {
                 let mut store: Store = serde_json::from_slice(&bytes).map_err(|error| {
                     format!(
@@ -85,13 +95,17 @@ impl Store {
                     )
                 })?;
                 store.path = Some(path);
+                store.protection = protection.clone();
                 Ok(store)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
-                path: Some(path),
-                ..Self::default()
-            }),
-            Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+            Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Self {
+                    path: Some(path),
+                    protection: protection.clone(),
+                    ..Self::default()
+                })
+            }
+            Err(error) => Err(cannot("read", &path, error)),
         }
     }
 
@@ -376,7 +390,8 @@ impl Store {
         let result = serde_json::to_vec(self)
             .map_err(|error| error.to_string())
             .and_then(|bytes| {
-                thrum_core::mls::write_private_file(path, &bytes).map_err(|e| e.to_string())
+                write_file(path, MESSAGES, &bytes, self.protection.as_deref())
+                    .map_err(|error| error.to_string())
             });
         if let Err(error) = result {
             crate::errln!("warning: could not save {}: {error}", path.display());
