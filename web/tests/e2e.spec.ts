@@ -425,7 +425,9 @@ test("a member added back does not send into the group they were removed from", 
     .poll(async () => (await revolving()).epoch)
     .toBeGreaterThan(conversation.epoch);
 
-  // The server lists him again, but nobody has brought his device back in.
+  // The server lists him again, but nobody has brought his device back in:
+  // her browser would at its next sync, so it is away until he has tried.
+  await mona.goto("about:blank");
   const added = await request.post(members, { headers, data: { members: ["nils"] } });
   expect(added.ok()).toBe(true);
   await send(nils, "can anyone read this?");
@@ -433,6 +435,7 @@ test("a member added back does not send into the group they were removed from", 
   await expect(nils.getByRole("listitem").filter({ hasText: "can anyone" })).toHaveCount(0);
 
   // Mona's browser adds him, and then his message goes through.
+  await mona.goto("/");
   await openConversation(mona, "revolving");
   await mona.getByRole("link", { name: "Details", exact: true }).click();
   await mona.getByLabel("Add member by username").fill("nils");
