@@ -83,6 +83,11 @@ When you add a network-facing parser, add a target in both layers.
   sleep, a widened timeout, or a skipped test is not a fix. If an interim step
   cannot be avoided, label it as temporary where it lives and open an issue for
   the complete fix before it merges.
+- Use only published cryptographic protocols, as published, through the
+  platform's implementation or a maintained and widely used library's. Thrum
+  has no key agreement, key wrapping, or encryption scheme of its own, and
+  takes none. Settle a new use of cryptography, or a change to one, in a
+  decision record before writing the code.
 - Keep commits small and green; write commit messages about the code.
 - This is a public repository: never commit secrets, tokens, or personal
   data, and keep test fixtures to obviously fake values.
