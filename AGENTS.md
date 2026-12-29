@@ -9,4 +9,7 @@ everyone else. In short:
 - Run the checks in CONTRIBUTING.md before pushing.
 - Changes to the architecture, the stack, the scope, or a security property
   need a decision record in `docs/decisions/`.
+- Use only published cryptographic protocols, through the platform's or a
+  maintained library's implementation, never a scheme of our own, and settle any
+  new use in a decision record before writing the code.
 - This is a public repository: never commit secrets, tokens, or personal data.
